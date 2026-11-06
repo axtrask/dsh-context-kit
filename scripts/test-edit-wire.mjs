@@ -148,8 +148,13 @@ async function mountPlugin(rowConfig) {
  * @returns the number of registered listeners.
  */
 function listenerCount(context, name) {
-  const hooks = context?.events?._hooks?.[name];
-  return Array.isArray(hooks) ? hooks.length : -1;
+  const registry = context?.events?._hooks;
+  if (registry === undefined || registry === null || typeof registry !== 'object') throw new Error('the Host listener registry is unavailable');
+  const hooks = registry[name];
+  // Current Cordis removes the event key when its final listener is disposed.
+  if (hooks === undefined) return 0;
+  if (!Array.isArray(hooks)) throw new Error('the Host listener registry has an unsupported shape');
+  return hooks.length;
 }
 
 /** A live session with one question and one reply, as the loop writes them. */

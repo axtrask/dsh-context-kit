@@ -431,7 +431,7 @@ ok('a list lease aborts a timeout and runs exactly one queued retry', async () =
 
 ok('one foreground refresh performs one LIST surface read and no STATUS read', async () => {
   globalThis.__ctxkitForegroundLoad = { calls: [], notices: [], state: { sessionId: 'session-1', epoch: 4, request: 0, entries: [], transcript: [], hidden: [], listed: false, draft: null, pending: null, open: false } };
-  const { performLoad } = panelConsts(SCRIPT, ['performLoad'], [
+  const { performLoad } = panelConsts(SCRIPT, ['entryOwners', 'performLoad'], [
     'const STATE = globalThis.__ctxkitForegroundLoad.state;',
     'const syncSession = () => {}; const currentSessionId = () => STATE.sessionId;',
     'const isCurrent = (sessionId, epoch) => STATE.sessionId === sessionId && STATE.epoch === epoch;',
@@ -649,7 +649,7 @@ ok('the Host answers every advertised method while the panel never duplicates ST
   }
   assert.ok(!panel.includes(`call('${EDIT_METHODS.status}'`), 'the editor surface still issues a duplicate STATUS read');
   assert.deepEqual(Object.keys(EDIT_METHODS).sort(), [
-    'commit', 'deleteBlock', 'deleteMessage', 'deleteTurn', 'list', 'restore', 'status', 'truncateAfter'
+    'commit', 'deleteBlock', 'deleteEvent', 'deleteMessage', 'deleteTurn', 'list', 'restore', 'status', 'truncateAfter'
   ]);
 });
 
@@ -1179,7 +1179,7 @@ ok('the decorator hides only the exact assistant row for a delete-message tombst
     'const flowRows = () => [...document.querySelectorAll(FLOW_SELECTOR)];',
     'const running = () => false; const installAffordance = () => {};',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const PENCIL_ATTR = "data-ctxkit-pencil";',
-    'const projectRow = () => {}; const placeDeleteAction = () => {}; const deletionActions = () => []; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const projectRow = () => {}; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const decorateBlocks = () => {}; const decorateRowRestores = () => {}; const blockViews = new Set(); const toolControls = new Map(); const rowRestores = new Map();'
   ].join('\n'));
   STATE.sessionId = 'test-session';
@@ -1359,7 +1359,7 @@ ok('a direct human row keeps distinct delete-turn and truncate-after actions wit
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1405,7 +1405,7 @@ ok('an unmatched visible user row does not expose unusable destructive controls'
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'placeDeleteAction'
+    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitUnavailableActionDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1445,7 +1445,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1453,6 +1453,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
     'const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip";',
     'const installAffordance = () => {};',
     'const requestTurnDeletion = () => { throw Error("assistant action called deleteTurn"); };',
+    'const requestTruncateAfter = () => {};',
     'const requestMessageDeletion = (entry, control) => globalThis.__ctxkitDeleteAction.calls.push([entry, control]);',
     'const userActionStrip = () => null;',
     'const assistantActionStrip = () => globalThis.__ctxkitDeleteAction.strip;',
@@ -1468,7 +1469,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
   placeDeleteAction(row, entry);
   const first = strip.querySelector('[data-ctxkit-delete]');
   placeDeleteAction(row, entry);
-  assert.equal(strip.querySelectorAll('[data-ctxkit-delete]').length, 1, 'a second decoration duplicated Delete message');
+  assert.equal(strip.querySelectorAll('[data-ctxkit-delete]').length, 2, 'delete-message and suffix actions must appear exactly once');
   assert.equal(strip.querySelector('[data-ctxkit-delete]'), first, 'a stable assistant delete action was replaced');
   assert.equal(first.getAttribute('data-ctxkit-delete'), 'message:18');
   assert.equal(first.parentNode, strip, 'the assistant delete action fell back into the wide message row');
@@ -1540,7 +1541,7 @@ ok('turn deletion waits for confirmation, sends the exact payload, and refreshes
   const { STATE, requestTurnDeletion } = panelConsts(injectEditor(PAGE), [
     'STATE', 'entryFor', 'canDeleteTurn', 'requestTurnDeletion'
   ], [
-    'const syncSession = () => {};',
+    'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => globalThis.__ctxkitDelete.running;',
     'const say = (message, kind) => globalThis.__ctxkitDelete.notices.push([message, kind]);',
     'const leaveDraft = () => true;',
@@ -1588,9 +1589,9 @@ ok('turn deletion waits for confirmation, sends the exact payload, and refreshes
 ok('truncate-after requires confirmation and sends the retained user boundary exactly', async () => {
   globalThis.__ctxkitTruncate = { confirmation: null, calls: [], loads: 0, focuses: 0, notices: [], answer: { ok: true } };
   const { STATE, requestTruncateAfter } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'entryFor', 'canDeleteTurn', 'requestTruncateAfter'
+    'STATE', 'entryFor', 'canDeleteTurn', 'mutateHistory', 'requestTruncateAfter'
   ], [
-    'const syncSession = () => {};',
+    'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => false;',
     'const say = (message, kind) => globalThis.__ctxkitTruncate.notices.push([message, kind]);',
     'const leaveDraft = () => true;',
@@ -1607,8 +1608,8 @@ ok('truncate-after requires confirmation and sends the retained user boundary ex
   STATE.transcript = [entry];
 
   requestTruncateAfter(entry, { isConnected: true, disabled: false });
-  assert.equal(globalThis.__ctxkitTruncate.confirmation.action, 'Hide all history after this message');
-  assert.match(globalThis.__ctxkitTruncate.confirmation.message, /Keep this message/u);
+  assert.equal(globalThis.__ctxkitTruncate.confirmation.action, 'Delete later history');
+  assert.match(globalThis.__ctxkitTruncate.confirmation.message, /Keep the selected element/u);
   assert.deepEqual(globalThis.__ctxkitTruncate.calls, [], 'truncate-after ran before confirmation');
   await globalThis.__ctxkitTruncate.confirmation.accept();
   assert.deepEqual(globalThis.__ctxkitTruncate.calls, [[EDIT_METHODS.truncateAfter, {
@@ -1631,7 +1632,7 @@ ok('assistant deletion waits for confirmation and sends the exact message payloa
   const { STATE, requestMessageDeletion } = panelConsts(injectEditor(PAGE), [
     'STATE', 'entryFor', 'canDeleteMessage', 'requestMessageDeletion'
   ], [
-    'const syncSession = () => {};',
+    'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => globalThis.__ctxkitDeleteMessage.running;',
     'const say = (message, kind) => globalThis.__ctxkitDeleteMessage.notices.push([message, kind]);',
     'const leaveDraft = () => true;',
@@ -2314,20 +2315,24 @@ ok('the delete-turn route removes every assistant and tool envelope before the n
   })).body.result.value;
   assert.equal(editedBoundary.ok, true, JSON.stringify(editedBoundary));
   const afterBoundaryEdit = (await panel.answer(EDIT_METHODS.list, { sessionId: panel.sessionId })).body.result.value;
-  assert.equal(afterBoundaryEdit.hidden.length, 0,
-    'a tombstone with a replaced next-user boundary must refuse atomically instead of hiding a wider slice');
+  assert.equal(afterBoundaryEdit.hidden.length, 6,
+    'editing a surviving boundary must rebase its identity without resurrecting the deleted turn');
+  assert.equal(afterBoundaryEdit.transcript.length, 2, 'boundary rebasing hid a wider slice or restored the deleted turn');
   assert.equal(afterBoundaryEdit.transcript.at(-2)?.text, 'NEXT QUESTION EDITED');
   assert.equal(afterBoundaryEdit.transcript.at(-1)?.text, 'NEXT ANSWER');
-  assert.equal(afterBoundaryEdit.transcript[0]?.text, 'QUESTION',
-    'atomic refusal must leave the formerly deleted turn visible');
-
   const providerMessages = panel.session.deriveMessages();
   const providerPlan = planWireRewrite(providerMessages, panel.wire.editsFor(panel.sessionId));
-  assert.equal(providerPlan.ok, false, 'the replaced boundary must invalidate the deletion tombstone');
-  assert.equal(providerPlan.applied.length, 0);
-  assert.match(providerPlan.refused[0]?.reason ?? '', /next user-message boundary changed/u);
-  assert.equal(providerPlan.messages.length, providerMessages.length,
-    'boundary refusal must not partially remove the earlier turn');
+  assert.equal(providerPlan.ok, true, 'a journaled boundary replacement invalidated the deletion tombstone');
+  assert.equal(providerPlan.messages.length, 2);
+  // Only the verified durable replacement is rebased. An unrelated reused boundary
+  // must retain the original atomic-refusal guard, not widen the removed turn.
+  const foreign = providerMessages.map(message => message.id === editedBoundary.report.replacementId
+    ? { ...message, id: 'unrelated-user-boundary' } : message);
+  const refused = planWireRewrite(foreign, panel.wire.editsFor(panel.sessionId));
+  assert.equal(refused.ok, false, 'a foreign boundary must invalidate the deletion tombstone');
+  assert.equal(refused.applied.length, 0);
+  assert.match(refused.refused[0]?.reason ?? '', /next user-message boundary changed/u);
+  assert.equal(refused.messages.length, foreign.length, 'boundary refusal must not partially remove the earlier turn');
 });
 
 ok('the delete-message route tombstones exactly one assistant envelope without mutating the log', async () => {
@@ -2775,7 +2780,7 @@ ok('edited Thinking projects through one stable wrapper without changing disclos
   };
   const { STATE, projections, projectRow } = panelConsts(injectEditor(PAGE), [
     'STATE', 'targetsOf', 'labelOf', 'badgeText', 'hasToken', 'embeddedContent', 'restoreDisplay',
-    'restoreProjection', 'textLayout', 'projections', 'projectRow'
+    'ownedControl', 'projectionCurrent', 'restoreProjection', 'textLayout', 'projections', 'projectRow'
   ], 'const document = globalThis.__ctxkitProjectionDocument;');
   STATE.sessionId = 'test-session';
   const entry = {
@@ -2857,7 +2862,7 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
-    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const generationRunning = () => globalThis.__ctxkitGeneration.running; const STOP_GENERATION = "Generation is running. Stop generation before editing or deleting history."; const say = (message, kind) => globalThis.__ctxkitGeneration.notices.push([message, kind]);',
     'const getComputedStyle = () => ({ position: "static" });',
     'const projectRow = () => {};', // Display projection is driven by the full browser regression.
@@ -2982,7 +2987,7 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
-    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const generationRunning = () => globalThis.__ctxkitGeneration.running; const STOP_GENERATION = "Generation is running. Stop generation before editing or deleting history."; const say = (message, kind) => globalThis.__ctxkitGeneration.notices.push([message, kind]);',
     'const getComputedStyle = () => ({ position: "static" });',
     'const projectRow = () => {};',
@@ -3036,7 +3041,7 @@ ok('a cached text click opens before an unresolved Host refresh', async () => {
   const { STATE, openAt } = panelConsts(injectEditor(PAGE), [
     'STATE', 'parseKey', 'targetKey', 'openAt'
   ], [
-    'const syncSession = () => {};',
+    'const syncSession = () => {}; const ownsEntry = () => true;',
     'const leaveDraft = () => true;',
     'const focusInline = (seq, at, returnFocus) => { globalThis.__ctxkitImmediate.focuses.push([seq, at, returnFocus]); return Promise.resolve(true); };',
     'const load = (foreground) => { globalThis.__ctxkitImmediate.loads.push(foreground); return new Promise(() => {}); };',

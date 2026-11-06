@@ -188,9 +188,13 @@ async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mou
     const current = state.sessions[payload.sessionId] || [];
     let value;
     if (method.endsWith('.list')) value = { ok: true, sessionId: payload.sessionId, entries: structuredClone(current.slice(-40)),
-      transcript: structuredClone(current), counts: { total: current.length, editable: current.length }, editor: { enabled: true }, doctrine: [] };
+      transcript: structuredClone(current), events: structuredClone(state.events || []), hidden: structuredClone(state.hidden || []),
+      operations: structuredClone(state.operations || []), counts: { total: current.length, editable: current.length }, editor: { enabled: true }, doctrine: [] };
     else if (method.endsWith('.status')) value = state.statuses[payload.sessionId];
-    else {
+    else if (typeof state.mutate === 'function') {
+      state.commits.push(payload);
+      value = await state.mutate(method, payload);
+    } else {
       state.commits.push(payload);
       const item = current.find(e => e.seq === payload.seq && e.id === payload.id);
       const block = item?.targets.find(t => t.at === payload.block);
@@ -265,10 +269,11 @@ async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mou
   } finally { clearTimeout(deadline); await context.close(); }
 }
 
+const casePattern = process.env.EDITOR_CASE || (process.argv.includes('--history-deletion') ? '^History deletion' : '');
 const check = async (name, run, options) => {
-  if (process.env.EDITOR_CASE && !new RegExp(process.env.EDITOR_CASE).test(name)) return;
+  if (casePattern && !new RegExp(casePattern).test(name)) return;
   try { await fixture(run, options); checks++; console.log(`[ok] ${name}`); }
-  catch (error) { failures.push(name); console.error(`[FAIL] ${name}: ${error.message}`); }
+  catch (error) { failures.push(name); console.error(`[FAIL] ${name}: ${error.stack || error.message}`); }
 };
 const confirmEdit = (page, accept = true) => page.locator('#dsh-context-kit-editor .confirm ' + (accept ? '.accept' : '.keep')).click();
 /**
@@ -285,6 +290,214 @@ const openTarget = async (chat, key) => {
   await new Promise((resolve) => setTimeout(resolve, 320));
 };
 try {
+  for (const width of [1280, 390]) await check(`History deletion: turn and errors disappear and restore at ${width}px`, async ({ page, panel, chat, state, refresh, settle }) => {
+    const original = structuredClone(state.sessions.A);
+    state.sessions.A[0].directUser = true;
+    state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', turn: 8, text: 'Model failed', flowBody: 'turn-error8', hidden: false }];
+    await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="20:turn-error8" data-chat-flow-kind="turn-error"><div data-slot="conversation.chat.node">Model failed</div></div>'));
+    state.mutate = (method, payload) => {
+      if (method.endsWith('.deleteTurn')) {
+        assert.equal(payload.id, 'u1');
+        state.hidden = state.sessions.A.map(e => ({ ...e, deletedTurn: true, operationId: 'delete-1' }));
+        state.sessions.A = [];
+        state.events[0].hidden = true;
+        state.operations = [{ id: 'delete-1', kind: 'turn', turn: 8 }];
+      } else {
+        assert.equal(method, 'contextKit.edit.restore'); assert.equal(payload.operationId, 'delete-1');
+        state.sessions.A = original; state.hidden = []; state.operations = []; state.events[0].hidden = false;
+      }
+      return { ok: true };
+    };
+    await refresh(); await settle();
+    const remove = chat.getByRole('button', { name: 'Delete this user turn', exact: true });
+    await chat.locator('[data-chat-flow-kind="user"]').hover();
+    await remove.click(); await confirmEdit(page, false); assert.equal(state.commits.length, 0, 'cancel must not mutate');
+    await chat.locator('[data-chat-flow-kind="user"]').hover();
+    await remove.click(); await confirmEdit(page);
+    await page.waitForFunction(() => document.querySelector('[data-chat-flow-kind="user"]').getAttribute('data-ctxkit-deleted-turn') !== null);
+    await settle();
+    assert.equal(await chat.locator('[data-chat-flow-kind="user"]').isVisible(), false);
+    assert.equal(await chat.locator('[data-chat-flow-kind="assistant-step"]').isVisible(), false);
+    assert.equal(await chat.locator('[data-chat-flow-kind="turn-error"]').isVisible(), false, 'deleted errors must disappear, not turn gray');
+    assert.match(await panel.locator('.launch').getAttribute('aria-label'), /Restore deleted items/);
+    await panel.locator('.launch').click();
+    assert.equal(await panel.locator('.recovery').getAttribute('open'), '');
+    await panel.locator('.recovery').getByRole('button', { name: 'Restore' }).click();
+    await settle();
+    assert.equal(await chat.locator('[data-chat-flow-kind="user"]').isVisible(), true);
+    assert.equal(await chat.locator('[data-chat-flow-kind="turn-error"]').isVisible(), true);
+    assert.equal(state.operations.length, 0);
+  }, { width });
+
+  await check('History deletion: selected-session generation disables deletion and a pending confirmation', async ({ page, panel, chat, state, refresh, settle }) => {
+    state.sessions.A[0].directUser = true; await refresh(); await settle();
+    const remove = chat.getByRole('button', { name: 'Delete this user turn', exact: true });
+    await chat.locator('[data-chat-flow-kind="user"]').hover();
+    await remove.click();
+    const setRunning = value => page.evaluate(value => {
+      window.__DSH_CONTEXT_KIT_GENERATING__ = () => value;
+      window.dispatchEvent(new Event('dsh-context-kit:generation'));
+    }, value);
+    await setRunning(true); await settle();
+    assert.equal(await remove.isDisabled(), true);
+    assert.equal(await panel.locator('.confirm .accept').isDisabled(), true);
+    await panel.locator('.confirm .accept').evaluate(button => button.click());
+    assert.equal(state.commits.length, 0, 'generation cannot mutate even through an already open modal');
+    await confirmEdit(page, false);
+    await setRunning(false); await settle();
+    assert.equal(await remove.isEnabled(), true, 'controls must recover after generation');
+  });
+
+  await check('History deletion: native errors and opaque elements expose exact delete and suffix anchors', async ({ page, panel, chat, row, state, refresh, settle }) => {
+    state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', turn: 15, text: 'Model failed', flowBody: 'turn-error15', hidden: false }];
+    state.sessions.A[1].targets.push(target(5, 'opaque', '', { editable: false, label: 'Image', kind: 'image' }));
+    await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="20:turn-error15" data-chat-flow-kind="turn-error"><div data-slot="conversation.chat.node">Model failed</div></div>'));
+    state.mutate = (method, payload) => {
+      if (method.endsWith('.deleteEvent')) {
+        assert.equal(payload.seq, 20); assert.equal(payload.id, 'event:20'); assert.equal(payload.expected, 'Model failed');
+        state.events[0].hidden = true; state.operations = [{ id: 'event-op', kind: 'event' }];
+      }
+      return { ok: true };
+    };
+    await refresh(); await settle();
+    const errorRow = chat.locator('[data-chat-flow-kind="turn-error"]');
+    await errorRow.hover();
+    await errorRow.getByRole('button', { name: 'Delete this event', exact: true }).click(); await confirmEdit(page);
+    await settle(); assert.equal(await errorRow.isVisible(), false);
+    await panel.locator('.launch').click();
+    const elements = row(15).locator('details').filter({ has: page.locator('summary', { hasText: 'Individual elements' }) });
+    await elements.locator('summary').click();
+    const image = elements.locator('.acts').filter({ hasText: 'Image [block 5]' });
+    await image.getByRole('button', { name: 'Delete element', exact: true }).click(); await confirmEdit(page); await settle();
+    assert.equal(state.requests.at(-2)?.method?.startsWith('contextKit.edit.'), true);
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.deleteBlock' && r.payload.seq === 15 && r.payload.block === 5));
+    // Every ordinary assistant message can serve as a suffix anchor, not only direct user turns.
+    await row(15).locator(':scope > .acts').getByRole('button', { name: 'Delete everything after this element', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === undefined));
+    await panel.locator('header .x').click();
+    await chat.locator('[data-chat-flow-kind="assistant-step"] ._markdown_kcgor_5').hover();
+    const suffix = chat.locator('[data-ctxkit-for="15:2"]').getByRole('button', { name: 'Delete everything after this element', exact: true });
+    await suffix.focus(); await suffix.press('Enter');
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === 2 && r.payload.expected === 'ANSWER'));
+  });
+
+  await check('History deletion: suffix after a native error and tool interaction retains the exact raw anchor', async ({ page, panel, chat, state, refresh, settle }) => {
+    state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', turn: 15, text: 'Model failed', flowBody: 'turn-error15', hidden: false }];
+    state.sessions.A[1].targets.push(target(4, 'tool-call', '', { editable: false, label: 'Tool call', toolCallId: 'call-4' }));
+    await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="20:turn-error15" data-chat-flow-kind="turn-error"><div data-slot="conversation.chat.node">Model failed</div></div><div data-chat-flow-key="18:tool-callcall-4" data-chat-flow-kind="tool-call"><div data-slot="conversation.chat.node">Tool invocation</div></div>'));
+    state.mutate = () => ({ ok: true });
+    await refresh(); await settle();
+    await chat.locator('[data-chat-flow-kind="turn-error"]').hover();
+    await chat.locator('[data-chat-flow-kind="turn-error"]').getByRole('button', { name: 'Delete everything after this element', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 20 && r.payload.id === 'event:20'));
+    await chat.locator('[data-chat-flow-kind="tool-call"]').hover();
+    await chat.locator('[data-chat-flow-kind="tool-call"]').getByRole('button', { name: 'Delete everything after this tool interaction', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === 4));
+    await chat.locator('[data-chat-flow-kind="tool-call"]').hover();
+    const removeTool = chat.locator('[data-chat-flow-kind="tool-call"]').getByRole('button', { name: 'Delete tool call and result', exact: true });
+    await removeTool.focus(); await removeTool.press('Enter');
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.deleteBlock' && r.payload.seq === 15 && r.payload.block === 4));
+  });
+
+  await check('History deletion: user attachment and merged text blocks delete independently and restore', async ({ page, panel, chat, row, state, refresh, settle }) => {
+    page.setDefaultTimeout(6000);
+    const trace = (phase) => { if (process.env.EDITOR_DEBUG) console.log('[user blocks] ' + phase); };
+    trace('setup');
+    const user = state.sessions.A[0];
+    user.targets.push(target(1, 'text', 'SECOND', { label: 'Message' }), target(2, 'image', '', { label: 'Image', editable: false }));
+    user.text = 'QUESTIONSECOND';
+    const original = structuredClone(user);
+    await chat.locator('[data-chat-flow-kind="user"] .Sixlwa_bubble').evaluate(node => { node.textContent = 'QUESTIONSECOND'; });
+    state.mutate = (method, payload) => {
+      if (method === 'contextKit.edit.restore') { state.sessions.A[0] = structuredClone(original); state.operations = []; }
+      else {
+        assert.equal(method, 'contextKit.edit.deleteBlock');
+        const current = state.sessions.A[0];
+        const hidden = current.targets.find(target => target.at === payload.block);
+        current.hiddenBlocks = [hidden]; current.targets = current.targets.filter(target => target !== hidden);
+        current.text = current.targets.filter(target => target.kind === 'text').map(target => target.text).join('');
+        current.changed = true;
+        state.operations = [{ id: 'block-op', kind: 'delete-block', block: payload.block }];
+      }
+      return { ok: true };
+    };
+    await refresh(); await settle(); await panel.locator('.launch').click();
+    const remove = async (label) => {
+      const elements = row(8).locator('details').filter({ has: page.locator('summary', { hasText: 'Individual elements' }) });
+      await elements.locator('summary').click();
+      await elements.locator('.acts').filter({ hasText: label }).getByRole('button', { name: 'Delete element', exact: true }).click();
+      await confirmEdit(page); await settle();
+    };
+    const native = chat.locator('[data-chat-flow-kind="user"]');
+    trace('delete image');
+    await remove('Image [block 2]');
+    trace('image deleted');
+    assert.equal(await native.locator('img').isVisible(), false);
+    assert.equal(await native.locator('.Sixlwa_bubble').isVisible(), true);
+    assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'QUESTIONSECOND');
+    trace('restore image');
+    await panel.locator('.recovery button').click(); trace('restore requested'); await settle();
+    trace('image restored');
+    assert.equal(await native.locator('img').isVisible(), true);
+    trace('delete first text');
+    await remove('Message [block 0]');
+    trace('first text deleted');
+    assert.equal(await native.locator('.Sixlwa_bubble').isVisible(), true, 'deleting one merged text must not hide its sibling');
+    assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'SECOND');
+    assert.equal(await native.locator('img').isVisible(), true);
+    await panel.locator('.recovery button').click(); await settle();
+    assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'QUESTIONSECOND');
+  });
+
+  await check('History deletion: replacement sequence numbers do not move messages past their later errors', async ({ panel, state, refresh, settle }) => {
+    state.sessions.A[0].originSeq = state.sessions.A[0].seq;
+    state.sessions.A[0].seq = 50;
+    state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', text: 'Later failure', hidden: false }];
+    await refresh(); await settle(); await panel.locator('.launch').click();
+    const order = await panel.locator('li[data-seq]').evaluateAll(rows => rows.map(row => Number(row.dataset.seq)));
+    assert.ok(order.indexOf(50) >= 0 && order.indexOf(50) < order.indexOf(20), 'replacement stays in its original chronological slot');
+  });
+
+  await check('History deletion: stale native error controls cannot retarget the new session', async ({ page, chat, state, refresh, settle }) => {
+    state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', turn: 15, text: 'Same failure', flowBody: 'turn-error15', hidden: false }];
+    await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="8:turn-error15" data-chat-flow-kind="turn-error">Same failure</div>'));
+    await refresh(); await settle();
+    await chat.getByRole('button', { name: 'Delete this event', exact: true }).evaluate(button => {
+      window.view.setCurrent('B');
+      // Exercise the retained closure before the scheduled re-decoration can remove it.
+      button.click();
+    });
+    await settle();
+    assert.equal(await page.locator('#dsh-context-kit-editor .confirm').evaluate(dialog => dialog.open), false);
+    assert.equal(state.commits.length, 0, 'an old event control must not open confirmation or mutate session B');
+  });
+
+  await check('History deletion: individual retry attempts do not hide siblings; native deletion removes the whole group', async ({ page, panel, chat, row, state, refresh, settle }) => {
+    state.events = [20, 21].map(seq => ({ seq, id: 'event:' + seq, type: 'llm/retry', text: 'Retry ' + seq,
+      flowBody: 'model-retryretry-1', hidden: false }));
+    await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="11:model-retryretry-1" data-chat-flow-kind="model-retry">Retry attempts</div>'));
+    state.mutate = (method, payload) => {
+      assert.equal(method, 'contextKit.edit.deleteEvent');
+      for (const event of state.events) if (payload.group || event.seq === payload.seq) event.hidden = true;
+      return { ok: true };
+    };
+    await refresh(); await settle(); await panel.locator('.launch').click();
+    await row(20).getByRole('button', { name: 'Delete event', exact: true }).click(); await confirmEdit(page); await settle();
+    const retry = chat.locator('[data-chat-flow-kind="model-retry"]');
+    assert.equal(await retry.isVisible(), true, 'a surviving sibling attempt keeps the grouped native row visible');
+    assert.equal(state.commits[0].group, undefined);
+    await panel.locator('header .x').click(); await retry.hover();
+    await retry.getByRole('button', { name: 'Delete retry group', exact: true }).click(); await confirmEdit(page); await settle();
+    assert.equal(state.commits.at(-1).group, true);
+    assert.equal(state.commits.at(-1).seq, 21);
+    assert.equal(await retry.isVisible(), false);
+  });
+
   await check('Lifecycle: replacing and disposing the inline panel leaves no stale page hooks', async ({ page, panel, chat, settle, state }) => {
     await settle();
     const before = await page.evaluate(() => ({

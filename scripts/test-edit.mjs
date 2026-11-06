@@ -1782,10 +1782,11 @@ check('raw block origins survive deletion so the next block is not renumbered',
     && originEdits[0]?.block === 0,
   JSON.stringify({ origins: originPlan.blockOrigins[4], edit: originEdits[0]?.block }));
 
-const userBlockRefusal = edit.createEditStore({ restore: false }).deleteBlock('block-user', blockRequest, {
+const userBlockDeletion = edit.createEditStore({ restore: false }).deleteBlock('block-user', blockRequest, {
   messageIndex: 1, messageId: 'bu1', blockAt: 0
 });
-check('a direct user block is refused in favour of deleting its turn', userBlockRefusal.ok === false);
+check('a direct user block can be deleted independently without losing its audit', userBlockDeletion.ok === true
+  && userBlockDeletion.edit.targets[0].messageId === 'bu1');
 
 console.log(`\n${failures.length === 0 ? 'all edit behaviour tests passed' : `${failures.length} FAILURES: ${failures.join('; ')}`}`);
 process.exit(failures.length === 0 ? 0 : 1);

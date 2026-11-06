@@ -434,16 +434,16 @@ console.log('--- durable editor block targets ---');
   };
   const targets = durable.blockTargets(entry);
   check('text, reasoning, tool-call and nested tool-result blocks are exposed in order',
-    targets.map((target) => `${target.at}:${target.kind}`).join(',') === '0:text,1:reasoning,2:tool-call,3:tool-result',
+    targets.map((target) => `${target.at}:${target.kind}`).join(',') === '0:text,1:reasoning,2:tool-call,3:tool-result,4:image,5:tool-result,6:tool-result',
     JSON.stringify(targets));
   check('every target has its specified human label',
-    targets.map((target) => target.label).join(',') === 'Answer,Thinking,Tool call,Tool result',
+    targets.slice(0, 4).map((target) => target.label).join(',') === 'Answer,Thinking,Tool call,Tool result',
     targets.map((target) => target.label).join(','));
   check('target text uses the shared canonical text for every block kind',
-    targets.map((target) => target.text).join('|') === 'ANSWER|THINKING|{"path":"a.js"}|NESTED RESULT',
+    targets.slice(0, 4).map((target) => target.text).join('|') === 'ANSWER|THINKING|{"path":"a.js"}|NESTED RESULT',
     targets.map((target) => target.text).join('|'));
-  check('image, image-only result and malformed result blocks are not manufactured into targets',
-    targets.length === 4 && targets.every((target) => target.at < 4), JSON.stringify(targets));
+  check('opaque blocks remain deletion targets without manufacturing editable text',
+    targets.length === 7 && targets.slice(4).every(target => target.editable === false && target.text === ''), JSON.stringify(targets));
   check('assistant tool-call and nested tool-result targets stay on the wire branch',
     durable.editability(entry, 2).branch === durable.WIRE_BRANCH
       && durable.editability(entry, 3).branch === durable.WIRE_BRANCH
@@ -495,7 +495,8 @@ console.log('--- a durable edit of a host tool result ---');
   const originalOutsideContent = withoutContent(originalEvent.data);
   const targets = durable.blockTargets(entry);
   check('a host result text block is exposed and labelled Tool result',
-    targets.length === 1 && targets[0].kind === 'text' && targets[0].label === 'Tool result' && targets[0].text === 'HOST BODY',
+    targets.length === 2 && targets[0].kind === 'text' && targets[0].label === 'Tool result' && targets[0].text === 'HOST BODY'
+      && targets[1].kind === 'image' && targets[1].editable === false,
     JSON.stringify(targets));
   check('a host tool result selects the durable branch', durable.editability(entry, 0).branch === durable.DURABLE_BRANCH,
     JSON.stringify(durable.editability(entry, 0)));
@@ -646,7 +647,8 @@ console.log('--- malformed, unpaired and no-text host results are refused ---');
     eventAt: (seq) => (seq === 9 ? callEvent : seq === 10 ? noTextEvent : undefined)
   };
   const noTextEntry = durable.editableIndex(noTextStub).find((item) => item.type === durable.TOOL_EVENT);
-  check('image-only and empty nested results expose no target', durable.blockTargets(noTextEntry).length === 0,
+  check('image-only and empty nested results expose deletion-only targets', durable.blockTargets(noTextEntry).length === 2
+    && durable.blockTargets(noTextEntry).every(target => target.editable === false),
     JSON.stringify(durable.blockTargets(noTextEntry)));
   const noText = durable.commitToolResultEdit(noTextStub, noTextEntry, 'EDITED', { dryRun: true });
   check('a paired host result with no genuine text is refused without append',
@@ -932,15 +934,16 @@ console.log('--- durable edits of one selected user text block ---');
     && entry().message.content[0].text === 'WHOLE');
   const imageAt = durable.commitUserEdit(mixed, entry(), 'Y', { blockAt: 1 });
   check('the image is still not an editable block', imageAt.ok === false && /image block/u.test(String(imageAt.reason)));
-  check('so the panel offers the text block and nothing else', durable.blockTargets(entry()).map((target) => target.at).join(',') === '0'
-    && durable.blockTargets(entry())[0].editable === true);
+  check('only the text block is editable, while the image remains a deletion target', durable.blockTargets(entry()).map((target) => target.at).join(',') === '0,1'
+    && durable.blockTargets(entry())[0].editable === true && durable.blockTargets(entry())[1].editable === false);
 
   const only = Session.create(SessionId('editor-user-image-only'));
   only.append('user/message', llm.createUserMessage({ content: [{ ...image }], source: { kind: 'user' } }), { surfaceOp: 'append' });
   const nothingToSay = durable.commitUserEdit(only, durable.userMessages(only)[0], 'X');
   check('a message with no text block is refused in the words that say so', nothingToSay.ok === false
     && /no text block/u.test(String(nothingToSay.reason))
-    && durable.blockTargets(durable.userMessages(only)[0]).length === 0);
+    && durable.blockTargets(durable.userMessages(only)[0]).length === 1
+    && durable.blockTargets(durable.userMessages(only)[0])[0].editable === false);
 }
 
 console.log(`\n${failures.length === 0 ? 'all durable edit tests passed' : `${failures.length} FAILURES: ${failures.join('; ')}`}`);

@@ -9,9 +9,22 @@
   overlay; host `tool/result` events use a durable content-only replacement that preserves the
   envelope, message metadata, and call pairing. Editing signed visible reasoning converts it to
   ordinary provider-neutral text and removes stale signatures, without adding a status label to
-  the transcript. Opaque or redacted reasoning remains unavailable and cannot be selected.
-- Every direct human message has an icon action that hides all later history. Its confirmation
-  states that the selected user message is retained and only later history is hidden.
+  the transcript. Opaque or redacted reasoning remains unavailable for text editing.
+- Every indexed message, individual block, and native event can anchor **Delete everything after
+  this element**. The selected element stays; later blocks, messages, tool results, retries, and
+  errors are removed from the effective history. A retained tool call keeps its unique paired
+  result, even when it arrives after the boundary. Ambiguous or incomplete tool interactions fail
+  closed rather than corrupting the provider context.
+- **Individual elements** in the editor panel offers deletion for every raw content block,
+  including images and opaque blocks that cannot be text-edited. Native tool controls delete the
+  call together with its result; this does not undo the external tool's side effects. Errors and
+  other native trace events have separate delete actions and are never inserted as model messages.
+  A native retry row deletes its correlated group; the panel can delete individual attempts without
+  hiding surviving siblings. Controls retained from another session cannot retarget the new session.
+- Deleted messages, blocks, and errors disappear from Chat instead of becoming gray. The launcher
+  shows a recovery badge, and **Deleted history** opens automatically when there are active
+  deletions. Restore reverses that operation, including its errors; the original audit log is
+  preserved. Nothing is physically erased from the session log.
 - Mutations are disabled while generation is active and are also rejected by the server if a
   stale or modified client submits one. `editor.requireIdle: false` is accepted only as legacy
   configuration; it never disables this guard.
@@ -20,6 +33,18 @@
   raw editable index and reuses it for the effective projection.
 - Destructive success moves focus to a stable control before reloading the transcript. This
   avoids leaving keyboard focus inside a row that has just been removed.
+
+## Deletion regression checks
+
+- `npm run test:edit-history` covers the editor, persisted overlays, provider-wire projection,
+  native-event deletion, tool pairing, anchor recovery, Host generation guards, and client bridge.
+- `npm run test:edit-history:browser-deletion` runs the focused native-Chat deletion checks
+  (desktop and mobile restoration, active generation, raw-block cursors, suffixes, stale session
+  controls, and grouped retries) in an isolated mocked session, without changing real history.
+  As with the optional full browser suite, set `EDITOR_PLAYWRIGHT_MODULE` to an installed Playwright
+  module and optionally `EDITOR_BROWSER_PATH` to an installed Chromium executable.
+- Host modules load at DSH startup. After updating a linked installation, restart DSH yourself
+  and refresh the existing GUI; refreshing alone does not reload the Host mutation handlers.
 
 Historical implementation notes follow. The effective-text projection, B1-B6 fixes,
 tab-local client bridge, and verification scope are also documented in
