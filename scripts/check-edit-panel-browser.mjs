@@ -290,6 +290,133 @@ const openTarget = async (chat, key) => {
   await new Promise((resolve) => setTimeout(resolve, 320));
 };
 try {
+  await check('History deletion: tool result editing keeps the exact envelope across refresh, durable save and restore', async ({ page, panel, row, state, refresh, settle }) => {
+    const assistant = entry(15, [target(0, 'text', 'ASSISTANT UNCHANGED')]);
+    state.sessions.A = [assistant, entry(18, [target(0, 'text', 'TOOL OUTPUT', { label: 'Tool result' })],
+      { type: 'tool/result', id: 'tool1', originId: 'tool1', turn: 15, step: 1, branch: 'durable' })];
+    await refresh(); await settle(); await panel.locator('.launch').click();
+    await panel.getByRole('combobox', { name: 'Filter history' }).selectOption('tools');
+    await row(18).getByRole('button', { name: 'Edit', exact: true }).click();
+    assert.equal(await row(18).locator('textarea').isVisible(), true, 'Edit tool result must never open the assistant at the same turn and step');
+    await refresh(); await settle();
+    const area = row(18).locator('textarea');
+    assert.equal(await area.isVisible(), true, 'a clean tool-result draft must survive list refresh without retargeting');
+    await area.fill('EDITED TOOL OUTPUT'); await area.press('Control+Enter'); await settle();
+    assert.equal(state.commits[0].seq, 18); assert.equal(state.commits[0].id, 'tool1');
+    assert.equal(assistant.targets[0].text, 'ASSISTANT UNCHANGED');
+    assert.equal(state.sessions.A[1].targets[0].text, 'EDITED TOOL OUTPUT');
+    await row(118).getByRole('button', { name: 'Edit', exact: true }).click();
+    await row(118).getByRole('button', { name: 'Restore original', exact: true }).click(); await confirmEdit(page); await settle();
+    assert.equal(state.commits[1].seq, 118); assert.equal(state.commits[1].restore, true);
+    assert.equal(state.sessions.A[1].targets[0].text, 'TOOL OUTPUT');
+    assert.equal(assistant.targets[0].text, 'ASSISTANT UNCHANGED');
+  });
+
+  for (const width of [1280, 390]) await check(`History deletion: panel element editing saves and protects unsaved drafts at ${width}px`, async ({ page, panel, row, state, settle }) => {
+    await panel.locator('.launch').click();
+    assert.notEqual(await panel.locator('.panel').evaluate(n => getComputedStyle(n).backgroundColor), 'rgba(0, 0, 0, 0)',
+      'the panel must remain opaque even before native theme variables are available');
+    await page.screenshot({ path: join(home, 'history-panel-' + width + '.png') });
+    await row(15).locator('.elements > summary').click();
+    const answer = row(15).locator('.element').filter({ hasText: 'Answer [block 2]' });
+    assert.equal(await answer.locator('.element-preview').innerText(), 'ANSWER');
+    await answer.getByRole('button', { name: 'Edit element', exact: true }).click();
+    const area = row(15).getByRole('textbox', { name: 'Answer text for seq 15' });
+    await area.fill('ANSWER FROM PANEL');
+    await panel.getByRole('tab', { name: /^Deleted/ }).click();
+    assert.equal(await panel.locator('.confirm h3').innerText(), 'Discard changes?');
+    await confirmEdit(page, false);
+    assert.equal(await area.inputValue(), 'ANSWER FROM PANEL');
+    assert.equal(await panel.getByRole('tab', { name: /^History/ }).getAttribute('aria-selected'), 'true');
+    await area.press('Control+Enter'); await settle();
+    assert.equal(state.sessions.A[1].targets.find(t => t.at === 2).text, 'ANSWER FROM PANEL');
+    assert.equal(await row(15).locator('.text').innerText(), 'ANSWER FROM PANEL');
+    assert.equal(await row(15).getByRole('button', { name: 'Edit', exact: true }).isVisible(), true);
+    await row(15).getByRole('button', { name: 'Edit', exact: true }).click();
+    await area.fill('UNSAVED');
+    await panel.getByRole('combobox', { name: 'Filter history' }).selectOption('user');
+    await confirmEdit(page, false);
+    assert.equal(await area.inputValue(), 'UNSAVED');
+    assert.equal(await panel.getByRole('combobox', { name: 'Filter history' }).inputValue(), 'all');
+    await panel.getByRole('tab', { name: /^Deleted/ }).click(); await confirmEdit(page); await settle();
+    assert.equal(await panel.getByRole('tab', { name: /^Deleted/ }).getAttribute('aria-selected'), 'true');
+    assert.equal(state.sessions.A[1].targets.find(t => t.at === 2).text, 'ANSWER FROM PANEL', 'discarding a draft must not change saved history');
+  }, { width, hasTouch: width < 600 });
+
+  for (const width of [1280, 390]) await check(`History deletion: right panel has searchable history, clear event actions and a separate recovery view at ${width}px`, async ({ page, panel, row, state, refresh, settle, switchSession }) => {
+    state.sessions.A = [entry(1, [target(0, 'text', 'OLDER NEEDLE')]), ...Array.from({ length: 75 }, (_, i) => entry(30 + i, [target(0, 'text', 'Later message ' + i)]))];
+    state.events = [{ seq: 90, id: 'event:90', type: 'turn/end', text: 'Network failed', turn: 74, hidden: false }];
+    state.operations = [{ id: 'm1', kind: 'delete-message', before: 'Deleted answer', restorable: true }];
+    state.mutate = () => { state.operations = []; return { ok: true }; };
+    await refresh(); await settle();
+    await panel.locator('.launch').click();
+    assert.equal(await panel.getByRole('tab', { name: /^History/ }).getAttribute('aria-selected'), 'true');
+    const search = panel.getByRole('searchbox', { name: 'Search history' });
+    assert.equal(await panel.locator('li.row').count(), 60, 'large histories start with a bounded recent page');
+    await panel.getByRole('button', { name: /^Show earlier elements/ }).click();
+    assert.equal(await row(1).count(), 1, 'older elements remain reachable without searching');
+    await search.focus(); await search.press('Shift+Tab');
+    assert.equal(await panel.getByRole('tab', { name: /^History/ }).evaluate(n => n === n.getRootNode().activeElement), true);
+    await page.keyboard.press('Tab');
+    assert.equal(await search.evaluate(n => n === n.getRootNode().activeElement), true, 'keyboard navigation must include the search field');
+    await search.fill('OLDER NEEDLE');
+    assert.equal(await panel.locator('li.row').count(), 1, 'search must cover the full transcript, not only its last 40 messages');
+    assert.equal(await row(1).isVisible(), true);
+    await search.fill('no matching message');
+    assert.equal(await panel.getByText('No matching elements.').isVisible(), true);
+    await panel.getByRole('button', { name: 'Clear search', exact: true }).click();
+    await panel.getByRole('combobox', { name: 'Filter history' }).selectOption('events');
+    assert.equal(await panel.locator('li.row').count(), 1);
+    assert.equal(await panel.getByText('Unavailable:', { exact: false }).count(), 0, 'a deletable event is not an error in the editor');
+    await row(90).getByText('Actions', { exact: true }).click();
+    assert.equal(await row(90).getByRole('button', { name: 'Delete event', exact: true }).isVisible(), true);
+    await panel.getByRole('tab', { name: /^Deleted/ }).click();
+    assert.equal(await search.isVisible(), false);
+    await panel.locator('.recovery').getByRole('button', { name: /Restore deleted/ }).click(); await settle();
+    assert.equal(await panel.getByText('No deleted history.').isVisible(), true);
+    await panel.getByRole('tab', { name: /^History/ }).click();
+    await panel.getByRole('tab', { name: /^History/ }).press('ArrowLeft');
+    assert.equal(await panel.getByRole('tab', { name: /^Deleted/ }).getAttribute('aria-selected'), 'true');
+    const bounds = await panel.locator('.panel').boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1, 'the drawer must fit the viewport');
+    assert.equal(await panel.locator('.panel').evaluate(n => n.scrollWidth <= n.clientWidth), true);
+    await switchSession('B');
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await panel.getByRole('combobox', { name: 'Filter history' }).inputValue(), 'all');
+  }, { width, hasTouch: width < 600 });
+
+  for (const width of [1280, 390]) await check(`History deletion: suffix controls have one owner per boundary and one icon style at ${width}px`, async ({ page, panel, chat, state, refresh, settle, switchSession }) => {
+    state.sessions.A = [state.sessions.A[0], entry(15, [target(2, 'text', 'ANSWER')])];
+    state.sessions.A[0].directUser = true;
+    state.mutate = () => ({ ok: true });
+    await refresh(); await settle();
+    const visibleSuffixes = () => chat.getByRole('button', { name: /^Delete everything after/ });
+    assert.equal(await visibleSuffixes().count(), 2, 'a single-block message must not repeat its suffix action in the block toolbar');
+    await chat.locator('[data-chat-flow-kind="user"]').hover();
+    await chat.getByRole('button', { name: 'Delete everything after this element', exact: true }).first().click();
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 8 && r.payload.block === undefined));
+    state.sessions.A[1].targets.push(target(4, 'image', '', { editable: false }));
+    await refresh(); await settle();
+    assert.equal(await visibleSuffixes().count(), 3, 'an intermediate raw block keeps its distinct suffix boundary');
+    const block = chat.locator('[data-ctxkit-for="15:2"]').getByRole('button', { name: 'Delete everything after this answer block', exact: true });
+    const message = chat.locator('[data-ctxkit-delete="after:15"]').getByRole('button');
+    const svg = button => button.locator('svg').evaluate(n => n.outerHTML);
+    assert.equal(await svg(block), await svg(message), 'block and message actions must use identical SVG attributes');
+    const style = button => button.evaluate(n => {
+      const b = getComputedStyle(n), s = getComputedStyle(n.querySelector('svg'));
+      return [b.width, b.height, b.padding, b.borderRadius, s.width, s.height, s.strokeWidth];
+    });
+    assert.deepEqual(await style(block), await style(message), 'block and message actions must have one visual size and stroke');
+    await block.focus(); await block.press('Enter'); await confirmEdit(page); await settle();
+    assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === 2));
+    state.sessions.A[1].targets.pop();
+    await refresh(); await settle();
+    assert.equal(await visibleSuffixes().count(), 2, 'a retained pin must lose the redundant suffix after its trailing block disappears');
+    await switchSession('B');
+    assert.equal(await visibleSuffixes().count(), 1, 'switching sessions must not retain duplicate actions');
+  }, { width, hasTouch: width < 600 });
+
   for (const width of [1280, 390]) await check(`History deletion: turn and errors disappear and restore at ${width}px`, async ({ page, panel, chat, state, refresh, settle }) => {
     const original = structuredClone(state.sessions.A);
     state.sessions.A[0].directUser = true;
@@ -321,8 +448,9 @@ try {
     assert.equal(await chat.locator('[data-chat-flow-kind="turn-error"]').isVisible(), false, 'deleted errors must disappear, not turn gray');
     assert.match(await panel.locator('.launch').getAttribute('aria-label'), /Restore deleted items/);
     await panel.locator('.launch').click();
+    await panel.getByRole('tab', { name: /^Deleted/ }).click();
     assert.equal(await panel.locator('.recovery').getAttribute('open'), '');
-    await panel.locator('.recovery').getByRole('button', { name: 'Restore' }).click();
+    await panel.locator('.recovery').getByRole('button', { name: /Restore deleted/ }).click();
     await settle();
     assert.equal(await chat.locator('[data-chat-flow-kind="user"]').isVisible(), true);
     assert.equal(await chat.locator('[data-chat-flow-kind="turn-error"]').isVisible(), true);
@@ -372,12 +500,13 @@ try {
     assert.equal(state.requests.at(-2)?.method?.startsWith('contextKit.edit.'), true);
     assert.ok(state.requests.some(r => r.method === 'contextKit.edit.deleteBlock' && r.payload.seq === 15 && r.payload.block === 5));
     // Every ordinary assistant message can serve as a suffix anchor, not only direct user turns.
+    await row(15).locator('.actions-menu > summary').click();
     await row(15).locator(':scope > .acts').getByRole('button', { name: 'Delete everything after this element', exact: true }).click();
     await confirmEdit(page); await settle();
     assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === undefined));
     await panel.locator('header .x').click();
     await chat.locator('[data-chat-flow-kind="assistant-step"] ._markdown_kcgor_5').hover();
-    const suffix = chat.locator('[data-ctxkit-for="15:2"]').getByRole('button', { name: 'Delete everything after this element', exact: true });
+    const suffix = chat.locator('[data-ctxkit-for="15:2"]').getByRole('button', { name: 'Delete everything after this answer block', exact: true });
     await suffix.focus(); await suffix.press('Enter');
     await confirmEdit(page); await settle();
     assert.ok(state.requests.some(r => r.method === 'contextKit.edit.truncateAfter' && r.payload.seq === 15 && r.payload.block === 2 && r.payload.expected === 'ANSWER'));
@@ -385,7 +514,8 @@ try {
 
   await check('History deletion: suffix after a native error and tool interaction retains the exact raw anchor', async ({ page, panel, chat, state, refresh, settle }) => {
     state.events = [{ seq: 20, id: 'event:20', type: 'turn/end', turn: 15, text: 'Model failed', flowBody: 'turn-error15', hidden: false }];
-    state.sessions.A[1].targets.push(target(4, 'tool-call', '', { editable: false, label: 'Tool call', toolCallId: 'call-4' }));
+    state.sessions.A[1].targets.push(target(4, 'tool-call', '', { editable: false, label: 'Tool call', toolCallId: 'call-4' }),
+      target(6, 'image', '', { editable: false }));
     await chat.evaluate(node => node.insertAdjacentHTML('beforeend', '<div data-chat-flow-key="20:turn-error15" data-chat-flow-kind="turn-error"><div data-slot="conversation.chat.node">Model failed</div></div><div data-chat-flow-key="18:tool-callcall-4" data-chat-flow-kind="tool-call"><div data-slot="conversation.chat.node">Tool invocation</div></div>'));
     state.mutate = () => ({ ok: true });
     await refresh(); await settle();
@@ -402,6 +532,14 @@ try {
     await removeTool.focus(); await removeTool.press('Enter');
     await confirmEdit(page); await settle();
     assert.ok(state.requests.some(r => r.method === 'contextKit.edit.deleteBlock' && r.payload.seq === 15 && r.payload.block === 4));
+    state.sessions.A[1].targets.pop();
+    await refresh(); await settle();
+    assert.equal(await chat.locator('[data-chat-flow-kind="tool-call"]').getByRole('button', { name: /^Delete everything after/ }).count(), 0,
+      'a final tool call must not duplicate its message suffix');
+    await chat.locator('[data-chat-flow-kind="assistant-step"]').evaluate(node => node.remove());
+    await refresh(); await settle();
+    assert.equal(await chat.locator('[data-chat-flow-kind="tool-call"]').getByRole('button', { name: 'Delete everything after this tool interaction', exact: true }).count(), 1,
+      'a tool-only step must keep its only suffix control');
   });
 
   await check('History deletion: user attachment and merged text blocks delete independently and restore', async ({ page, panel, chat, row, state, refresh, settle }) => {
@@ -428,6 +566,7 @@ try {
     };
     await refresh(); await settle(); await panel.locator('.launch').click();
     const remove = async (label) => {
+      await panel.getByRole('tab', { name: /^History/ }).click();
       const elements = row(8).locator('details').filter({ has: page.locator('summary', { hasText: 'Individual elements' }) });
       await elements.locator('summary').click();
       await elements.locator('.acts').filter({ hasText: label }).getByRole('button', { name: 'Delete element', exact: true }).click();
@@ -441,6 +580,7 @@ try {
     assert.equal(await native.locator('.Sixlwa_bubble').isVisible(), true);
     assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'QUESTIONSECOND');
     trace('restore image');
+    await panel.getByRole('tab', { name: /^Deleted/ }).click();
     await panel.locator('.recovery button').click(); trace('restore requested'); await settle();
     trace('image restored');
     assert.equal(await native.locator('img').isVisible(), true);
@@ -450,6 +590,7 @@ try {
     assert.equal(await native.locator('.Sixlwa_bubble').isVisible(), true, 'deleting one merged text must not hide its sibling');
     assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'SECOND');
     assert.equal(await native.locator('img').isVisible(), true);
+    await panel.getByRole('tab', { name: /^Deleted/ }).click();
     await panel.locator('.recovery button').click(); await settle();
     assert.equal(await native.locator('.Sixlwa_bubble').innerText(), 'QUESTIONSECOND');
   });
@@ -487,6 +628,7 @@ try {
       return { ok: true };
     };
     await refresh(); await settle(); await panel.locator('.launch').click();
+    await row(20).locator('.actions-menu > summary').click();
     await row(20).getByRole('button', { name: 'Delete event', exact: true }).click(); await confirmEdit(page); await settle();
     const retry = chat.locator('[data-chat-flow-kind="model-retry"]');
     assert.equal(await retry.isVisible(), true, 'a surviving sibling attempt keeps the grouped native row visible');

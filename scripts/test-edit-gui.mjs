@@ -215,9 +215,9 @@ ok('both served stylesheets keep their rules and browser escape layers', () => {
   }
   assert.ok(css.startsWith(':host { all: initial;'), 'panel CSS must begin by resetting the shadow host');
   assert.ok(css.includes('.wrap.open { display: block; }'));
-  assert.ok(css.includes('width: min(760px, 92vw)'));
+  assert.ok(css.includes('width: min(620px, calc(100vw - 32px))'));
   assert.ok(css.includes('button:disabled { opacity: .5; cursor: default; }'));
-  assert.ok(css.includes('footer.good { color: var(--dsw-alias-state-success-primary); }'),
+  assert.ok(css.includes('footer.good { color: var(--dsw-alias-state-success-primary, #77c79a); }'),
     'the footer lost the theme success colour');
   // The explicit icon toolbar floats over its block: no resting box, no layout shift.
   assert.ok(pinCss.startsWith(':host { position: absolute;'), 'the action toolbar must not occupy message flow');
@@ -1102,7 +1102,19 @@ ok('each deletion kind is offered only for its own message role', () => {
   ]) assert.equal(canDeleteMessage(entry), false, JSON.stringify(entry));
 });
 
-ok('grouped seats use their canonical reply key and deleted turns include auxiliary flow rows', () => {
+ok('panel identities keep tool results separate from their assistant turn and step', () => {
+  const { editIdentity, entryByIdentity } = panelConsts(injectEditor(PAGE), ['entryFor', 'editIdentity', 'entryByIdentity']);
+  const assistant = { type: 'assistant/message', seq: 15, id: 'assistant', turn: 8, step: 2 };
+  const tool = { type: 'tool/result', seq: 18, originSeq: 18, id: 'tool', originId: 'tool', turn: 8, step: 2 };
+  const replacement = { ...tool, seq: 118, id: 'replacement' };
+  assert.deepEqual(entryByIdentity([assistant, tool], editIdentity(tool)), tool);
+  assert.deepEqual(entryByIdentity([assistant, replacement], editIdentity(tool)), replacement);
+  assert.deepEqual(entryByIdentity([assistant, replacement], editIdentity(assistant)), assistant);
+  assert.equal(entryByIdentity([assistant], editIdentity(tool)), undefined, 'missing results cannot fall back to an assistant');
+  assert.equal(entryByIdentity([tool, replacement], editIdentity(tool)), undefined, 'ambiguous origins must fail closed');
+});
+
+ok('grouped seats use their canonical reply key without guessing deletion of auxiliary rows', () => {
   const script = injectEditor(PAGE);
   const { stepOf, turnOf, deletedTurnsOf, deletedEntryFor } = panelConsts(script, [
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor'
@@ -1128,12 +1140,13 @@ ok('grouped seats use their canonical reply key and deleted turns include auxili
     row({ 'data-chat-flow-kind': 'tool', 'data-chat-flow-key': '15:tool-call8', 'data-chat-turn': '8' }),
     row({ 'data-chat-flow-key': '12:turn-process8', 'data-chat-turn': '8' }),
     row({ 'data-chat-flow-key': '9:turn-tail8', 'data-chat-turn': '8' })
-  ]) assert.equal(deletedEntryFor(hidden, hiddenTurns, auxiliary)?.turn, 8, 'an auxiliary row in the deleted turn stayed visible');
+  ]) assert.equal(deletedEntryFor(hidden, hiddenTurns, auxiliary), undefined,
+    'a shell, unknown tool or event needs its own deletion proof, not just a shared turn number');
   assert.equal(deletedEntryFor(hidden, hiddenTurns, row({ 'data-chat-turn': '9' })), undefined,
     'a neighboring turn was hidden');
   assert.equal(deletedEntryFor([{ type: 'user/message', originId: 'u1' }], new Set(),
-    row({ 'data-chat-flow-kind': 'user', 'data-chat-flow-key': '13:input-messageu1' })), undefined,
-  'a partially hidden row without Host deletion metadata must stay visible');
+    row({ 'data-chat-flow-kind': 'user', 'data-chat-flow-key': '13:input-messageu1' }))?.originId, 'u1',
+  'an exact hidden user envelope must match even when it is not a whole direct-human turn');
   assert.equal(deletedEntryFor([{ type: 'user/message', originId: 'u1', deletedTurn: true }], new Set(),
     row({ 'data-chat-flow-kind': 'user', 'data-chat-flow-key': '13:input-messageu1' }))?.originId, 'u1',
   'a deleted user-only turn must still match by origin id when the Host marks it deleted');
@@ -1179,7 +1192,7 @@ ok('the decorator hides only the exact assistant row for a delete-message tombst
     'const flowRows = () => [...document.querySelectorAll(FLOW_SELECTOR)];',
     'const running = () => false; const installAffordance = () => {};',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const PENCIL_ATTR = "data-ctxkit-pencil";',
-    'const projectRow = () => {}; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const projectRow = () => {}; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const decorateTurnShells = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const decorateBlocks = () => {}; const decorateRowRestores = () => {}; const blockViews = new Set(); const toolControls = new Map(); const rowRestores = new Map();'
   ].join('\n'));
   STATE.sessionId = 'test-session';
@@ -1359,7 +1372,7 @@ ok('a direct human row keeps distinct delete-turn and truncate-after actions wit
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1405,7 +1418,7 @@ ok('an unmatched visible user row does not expose unusable destructive controls'
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
+    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitUnavailableActionDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1445,7 +1458,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1483,10 +1496,12 @@ ok('an assistant row puts one exact delete-message action in its matching native
   assert.doesNotMatch(style.textContent, /:host\{[^}]*pointer-events:none/u,
     'the shadow style makes the destructive host permanently inert');
   assert.match(style.textContent,
-    /button\{[^}]*width:32px;height:32px;[^}]*border:0;[^}]*background:transparent/u,
+    /button\{[^}]*width:28px;height:28px;[^}]*border:0;[^}]*background:transparent/u,
     'the delete action is not a compact icon-only control');
-  assert.match(style.textContent, /svg\{[^}]*width:17px;height:17px;[^}]*stroke-width:2/u,
-    'the trash glyph is still too small or faint');
+  assert.match(style.textContent, /svg\{[^}]*width:16px;height:16px/u,
+    'the message glyph must match the block toolbar size');
+  assert.doesNotMatch(style.textContent, /stroke-width:/u,
+    'message styling must not override the shared icon stroke');
   assert.match(style.textContent, /@media\(pointer:coarse\)\{button\{min-height:44px/u,
     'touch input has no 44px delete target');
   const button = first.shadowRoot.children.find((child) => child.tagName === 'BUTTON');
@@ -2856,13 +2871,13 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
-    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'sameTarget',
+    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',
     'projections', 'pinnedRows', 'rowOwners', 'decorateTranscript'
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
-    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const decorateTurnShells = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const generationRunning = () => globalThis.__ctxkitGeneration.running; const STOP_GENERATION = "Generation is running. Stop generation before editing or deleting history."; const say = (message, kind) => globalThis.__ctxkitGeneration.notices.push([message, kind]);',
     'const getComputedStyle = () => ({ position: "static" });',
     'const projectRow = () => {};', // Display projection is driven by the full browser regression.
@@ -2981,13 +2996,13 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
-    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'sameTarget',
+    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',
     'projections', 'pinnedRows', 'rowOwners', 'decorateTranscript'
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
-    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
+    'const DELETE_ACTION_ATTR = "data-ctxkit-delete"; const DELETE_REGION_ATTR = "data-ctxkit-delete-region"; const DELETE_STRIP_ATTR = "data-ctxkit-delete-strip"; const placeDeleteAction = () => {}; const deletionActions = () => []; const updateMutationControls = () => {}; const decorateTurnShells = () => {}; const deleteOwnership = (rows, hiddenFor) => ({ rowState: new Map(rows.map((node) => [node, { hidden: hiddenFor(node), entry: entryFor(STATE.transcript, targetOf(node)) }])), deleteOwner: new Map() });',
     'const generationRunning = () => globalThis.__ctxkitGeneration.running; const STOP_GENERATION = "Generation is running. Stop generation before editing or deleting history."; const say = (message, kind) => globalThis.__ctxkitGeneration.notices.push([message, kind]);',
     'const getComputedStyle = () => ({ position: "static" });',
     'const projectRow = () => {};',
@@ -3039,7 +3054,7 @@ ok('the pencil key is <seq>:<at>, and the bare seq of the first release is still
 ok('a cached text click opens before an unresolved Host refresh', async () => {
   globalThis.__ctxkitImmediate = { focuses: [], loads: [] };
   const { STATE, openAt } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'parseKey', 'targetKey', 'openAt'
+    'STATE', 'parseKey', 'targetKey', 'editIdentity', 'openAt'
   ], [
     'const syncSession = () => {}; const ownsEntry = () => true;',
     'const leaveDraft = () => true;',

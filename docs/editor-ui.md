@@ -21,10 +21,21 @@
   other native trace events have separate delete actions and are never inserted as model messages.
   A native retry row deletes its correlated group; the panel can delete individual attempts without
   hiding surviving siblings. Controls retained from another session cannot retarget the new session.
-- Deleted messages, blocks, and errors disappear from Chat instead of becoming gray. The launcher
-  shows a recovery badge, and **Deleted history** opens automatically when there are active
-  deletions. Restore reverses that operation, including its errors; the original audit log is
-  preserved. Nothing is physically erased from the session log.
+- The right drawer separates **History** and **Deleted** views. Search covers the full effective
+  transcript, not only its recent preview; type filters separate user messages, assistant messages,
+  tool interactions, and errors/events. Large histories initially show 60 recent elements, with a
+  **Show earlier elements** control. Cards show a text preview, an edit action, a separate **Actions**
+  disclosure, and per-element previews. Switching views or filters never silently discards a draft.
+  Search, tabs, disclosures, and editing are keyboard-accessible; narrow screens use a full-width drawer.
+- Equivalent suffix actions have one owner: the last raw block shares its whole-message boundary.
+  Intermediate blocks retain their own explicitly labelled suffix action. Native row and block
+  buttons use the same glyph, stroke, size, and mobile touch target.
+- Deleted messages, blocks, and errors disappear from Chat instead of becoming gray. Proven empty
+  turn headers, process groups, and action tails disappear too, without hiding surviving events,
+  unknown content, active generation, or another session's rows. Tool-only rows match exact deleted
+  call IDs, never just a shared turn number. Restore removes only the editor's own visibility markers.
+  The launcher shows a recovery badge and the **Deleted** tab shows its operation count. Restore reverses
+  an operation, including its errors; the original audit log is preserved. Nothing is physically erased.
 - Mutations are disabled while generation is active and are also rejected by the server if a
   stale or modified client submits one. `editor.requireIdle: false` is accepted only as legacy
   configuration; it never disables this guard.
@@ -40,7 +51,10 @@
   native-event deletion, tool pairing, anchor recovery, Host generation guards, and client bridge.
 - `npm run test:edit-history:browser-deletion` runs the focused native-Chat deletion checks
   (desktop and mobile restoration, active generation, raw-block cursors, suffixes, stale session
-  controls, and grouped retries) in an isolated mocked session, without changing real history.
+  controls, grouped retries, panel search/paging, draft protection, and keyboard navigation), plus
+  empty-turn/process-shell guards and real hidden-call metadata projection. They use isolated mocked
+  sessions and an in-memory planner, without changing real history. The shell suite verifies its own
+  falsification by rejecting a script without shell cleanup and an API without call metadata.
   As with the optional full browser suite, set `EDITOR_PLAYWRIGHT_MODULE` to an installed Playwright
   module and optionally `EDITOR_BROWSER_PATH` to an installed Chromium executable.
 - Host modules load at DSH startup. After updating a linked installation, restart DSH yourself

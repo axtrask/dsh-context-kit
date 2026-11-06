@@ -48,7 +48,7 @@
   "scripts": {
     "test:metadata": "node scripts/test-bundle-metadata.mjs",
     "test:edit-history": "node scripts/test-edit.mjs && node scripts/test-edit-durable.mjs && node scripts/test-edit-deletion.mjs && node scripts/test-edit-wire.mjs && node scripts/test-edit-gui.mjs && node scripts/test-edit-gui-load-order.mjs && node scripts/test-edit-bridge.mjs",
-    "test:edit-history:browser-deletion": "node scripts/check-edit-panel-browser.mjs --history-deletion",
+    "test:edit-history:browser-deletion": "node scripts/check-edit-panel-browser.mjs --history-deletion && node scripts/test-edit-turn-shells.mjs",
     "test:publication": "npm run test:metadata && npm run test:edit-history && node scripts/test-command-argument-gate.mjs"
   },
   "files": [
