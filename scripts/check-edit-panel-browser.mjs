@@ -457,6 +457,47 @@ try {
     assert.equal(state.operations.length, 0);
   }, { width });
 
+  await check('History deletion: consecutive native deletions keep reused controls active and preserve later turns', async ({ page, chat, state, refresh, settle }) => {
+    state.hidden = []; state.operations = [];
+    state.sessions.A[0].directUser = true;
+    state.sessions.A.push(entry(22, [target(0, 'text', 'SECOND QUESTION', { label: 'Message' })],
+      { type: 'user/message', id: 'u2', originId: 'u2', directUser: true, branch: 'durable' }));
+    await chat.evaluate((node, html) => node.insertAdjacentHTML('beforeend', html), userRow('u2'));
+    state.mutate = (method, payload) => {
+      if (method.endsWith('.deleteMessage')) {
+        const idx = state.sessions.A.findIndex(e => e.id === payload.id);
+        assert.ok(idx >= 0, 'deleteMessage target must exist');
+        const [removed] = state.sessions.A.splice(idx, 1);
+        state.hidden.push({ ...removed, deletedTurn: false, deletedMessage: true, operationId: 'del-msg' });
+        state.operations.push({ id: 'del-msg', kind: 'delete-message', messageId: removed.id });
+        return { ok: true };
+      }
+      if (method.endsWith('.deleteTurn')) {
+        assert.equal(payload.id, 'u1');
+        const idx = state.sessions.A.findIndex(e => e.id === 'u1');
+        assert.ok(idx >= 0, 'deleteTurn target must exist');
+        const [removed] = state.sessions.A.splice(idx, 1);
+        state.hidden.push({ ...removed, deletedTurn: true, operationId: 'del-turn-1' });
+        state.operations.push({ id: 'del-turn-1', kind: 'delete-turn', messageId: 'u1' });
+        return { ok: true };
+      }
+      throw Error(`unexpected method ${method}`);
+    };
+    await refresh(); await settle();
+    await chat.locator('[data-chat-flow-kind="turn-tail"]').first().hover();
+    await chat.getByRole('button', { name: 'Delete this assistant message', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.equal(state.commits.length, 1);
+    const firstUser = chat.locator('[data-chat-flow-key="13:input-messageu1"]');
+    await firstUser.hover();
+    await firstUser.getByRole('button', { name: 'Delete this user turn', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.equal(state.commits.length, 2, 'reused native turn delete control must remain actionable across load epochs');
+    assert.equal(await firstUser.isVisible(), false, 'deleted first turn user row must disappear');
+    assert.equal(await chat.locator('[data-chat-flow-key="13:input-messageu2"]').isVisible(), true,
+      'deleting the first turn must keep the later turn visible');
+  });
+
   await check('History deletion: selected-session generation disables deletion and a pending confirmation', async ({ page, panel, chat, state, refresh, settle }) => {
     state.sessions.A[0].directUser = true; await refresh(); await settle();
     const remove = chat.getByRole('button', { name: 'Delete this user turn', exact: true });

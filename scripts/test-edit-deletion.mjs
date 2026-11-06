@@ -411,4 +411,98 @@ for (const action of ['committed', 'rolled-back']) {
   }
 }
 
+{
+  const { session, store, call } = mounted();
+  session.append('turn/end', { turn: 1 });
+  session.append('turn/start', { turn: 2 });
+  session.append('user/message', llm.createUserMessage({ content: [text('second question')], source: { kind: 'user' } }), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 2, step: 1, stream: [],
+    message: llm.createAssistantMessage({ content: [text('second answer')], source: { kind: 'model', provider: 'p', model: 'm' } }) }, { surfaceOp: 'append' });
+  session.append('turn/end', { turn: 2, reason: { kind: 'error', error: { message: 'turn 2 error' } } });
+  const [u1, , u2, a2] = editableIndex(session);
+
+  // Hide u2 via block deletion so Turn 2's surviving head is a2 (not a directUser message).
+  const hideU2 = await call(EDIT_METHODS.deleteBlock, { seq: u2.seq, id: u2.id, block: 0, expected: u2.text });
+  assert.equal(hideU2.ok, true, hideU2.reason);
+
+  // Deleting Turn 1 must stop at Turn 2's boundary and keep a2 + Turn 2's native error intact.
+  const delTurn1 = await call(EDIT_METHODS.deleteTurn, { seq: u1.seq, id: u1.id, expected: u1.text });
+  assert.equal(delTurn1.ok, true, delTurn1.reason);
+  let listed = await call(EDIT_METHODS.list);
+  assert.deepEqual(listed.entries.map(entry => entry.text), ['second answer'],
+    'deleting Turn 1 after u2 was hidden must not swallow Turn 2 reply a2');
+  assert.equal(listed.events.find(event => event.text === 'turn 2 error')?.hidden, false,
+    'deleting Turn 1 must not hide Turn 2 native error');
+  assert.deepEqual(listed.hidden.filter(entry => entry.deletedTurn).map(entry => entry.text), ['question', 'answer']);
+
+  // Restoring u2 while Turn 1 stays deleted must restore [u2, a2] without Turn 1 swallowing u2.
+  const restoredU2 = await call(EDIT_METHODS.restore, { operationId: hideU2.report.editId });
+  assert.equal(restoredU2.ok, true, restoredU2.reason);
+  listed = await call(EDIT_METHODS.list);
+  assert.deepEqual(listed.entries.map(entry => entry.text), ['second question', 'second answer'],
+    'restoring u2 while Turn 1 is deleted must leave all of Turn 2 visible');
+  const wire = planWireRewrite(session.deriveMessages(), store.editsFor(String(session.id)));
+  assert.equal(wire.ok, true, JSON.stringify(wire.refused));
+  assert.deepEqual(wire.messages.map(msg => msg.id), [u2.id, a2.id]);
+  checks += 1; console.log('[ok] deleting a turn never swallows a later turn whose user prompt was already hidden, and allows restoring that prompt');
+}
+
+{
+  const { session, store, call } = mounted();
+  session.append('turn/end', { turn: 1 });
+  session.append('turn/start', { turn: 2 });
+  session.append('user/message', llm.createUserMessage({ content: [text('second question')], source: { kind: 'user' } }), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 2, step: 1, stream: [],
+    message: llm.createAssistantMessage({ content: [text('second answer')], source: { kind: 'model', provider: 'p', model: 'm' } }) }, { surfaceOp: 'append' });
+  const [u1, , u2, a2] = editableIndex(session);
+
+  // Hide u2 and a2 separately so Turn 2 is completely hidden when Turn 1 is deleted (edit.next === null).
+  const hideU2 = await call(EDIT_METHODS.deleteBlock, { seq: u2.seq, id: u2.id, block: 0, expected: u2.text });
+  const hideA2 = await call(EDIT_METHODS.deleteMessage, { seq: a2.seq, id: a2.id, expected: a2.text });
+  const delTurn1 = await call(EDIT_METHODS.deleteTurn, { seq: u1.seq, id: u1.id, expected: u1.text });
+  assert.ok(hideU2.ok && hideA2.ok && delTurn1.ok);
+  assert.equal((await call(EDIT_METHODS.list)).entries.length, 0);
+
+  // Restoring a2 alone (while u2 and Turn 1 remain deleted) must not let Turn 1 swallow a2.
+  const restoredA2 = await call(EDIT_METHODS.restore, { operationId: hideA2.report.editId });
+  assert.equal(restoredA2.ok, true, restoredA2.reason);
+  const listed = await call(EDIT_METHODS.list);
+  assert.deepEqual(listed.entries.map(entry => entry.text), ['second answer'],
+    'restoring a2 from a previously hidden later turn must not be swallowed by Turn 1 deletion');
+  const wire = planWireRewrite(session.deriveMessages(), store.editsFor(String(session.id)));
+  assert.equal(wire.ok, true, JSON.stringify(wire.refused));
+  assert.deepEqual(wire.messages.map(msg => msg.id), [a2.id]);
+  checks += 1; console.log('[ok] restoring a later turn reply after deleting an earlier turn keeps the restored reply intact');
+}
+
+{
+  const { session, store, call } = mounted();
+  session.append('turn/end', { turn: 1 });
+  session.append('turn/start', { turn: 2 });
+  session.append('user/message', llm.createUserMessage({
+    content: [text('approval policy changed')],
+    source: { kind: 'user-approval' }
+  }), { surfaceOp: 'append' });
+  session.append('user/message', llm.createUserMessage({
+    content: [text('scheduled check')],
+    source: { kind: 'schedule' }
+  }), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 2, step: 1, stream: [],
+    message: llm.createAssistantMessage({ content: [text('scheduled answer')], source: { kind: 'model', provider: 'p', model: 'm' } }) }, { surfaceOp: 'append' });
+  session.append('turn/end', { turn: 2, reason: { kind: 'error', error: { message: 'scheduled turn error' } } });
+  const [u1, , inject2, sched2, a2] = editableIndex(session);
+
+  const delTurn1 = await call(EDIT_METHODS.deleteTurn, { seq: u1.seq, id: u1.id, expected: u1.text });
+  assert.equal(delTurn1.ok, true, delTurn1.reason);
+  const listed = await call(EDIT_METHODS.list);
+  assert.deepEqual(listed.entries.map(entry => entry.id), [inject2.id, sched2.id, a2.id],
+    'deleting Turn 1 must not delete pre-prompt user-approval or autonomous schedule messages in Turn 2');
+  assert.equal(listed.events.find(event => event.text === 'scheduled turn error')?.hidden, false,
+    'deleting Turn 1 must not hide an autonomous Turn 2 native error');
+  const wire = planWireRewrite(session.deriveMessages(), store.editsFor(String(session.id)));
+  assert.equal(wire.ok, true, JSON.stringify(wire.refused));
+  assert.deepEqual(wire.messages.map(msg => msg.id), [inject2.id, sched2.id, a2.id]);
+  checks += 1; console.log('[ok] deleting a turn stops at pre-prompt injected and autonomous next-turn boundaries');
+}
+
 console.log(`backend deletion: ${checks} checks passed`);
