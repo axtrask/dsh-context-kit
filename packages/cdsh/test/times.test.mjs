@@ -9,7 +9,7 @@ const internals = await import('data:text/javascript;base64,' + Buffer.from(inst
 
 test('the execution slot is state on the real native wrapper, never a fabricated child', () => {
   assert.match(times, /const EXEC_ATTR = 'data-dsu-exec'/)
-  assert.match(times, /function syncExecution\(flow, animate\)/)
+  assert.match(times, /function syncExecution\(flow, animate, cells\)/)
   assert.match(times, /document\.startViewTransition/)
   assert.match(style, /\[data-dsu-exec="current"\][^}]+flex:0 0 100%/)
   assert.match(style, /::view-transition-group\(dsu-exec-tool\)[^}]+animation-duration:220ms/)

@@ -11,9 +11,11 @@ import {
   formatToolTimestamp,
   installToolMotion,
   mergeToolTimes,
+  readToolMotionConfig,
   reflowToolGrid,
   syncToolTimestamps,
   toolMotionCss,
+  TOOL_MOTION_DEFAULTS,
 } from '../src/tool-motion.mjs'
 
 function fakeNode(rect) {
@@ -410,4 +412,238 @@ test('installer marks grouped flows and unconditionally cleans observer, subscri
       else globalThis[key] = value
     }
   }
+})
+
+/**
+ * Browser fakes plus the handles a test needs to drive one mount: the flow
+ * list that document.querySelectorAll returns, the captured MutationObserver,
+ * the rAF queue, the IntersectionObserver and a layout-read counter.
+ */
+function motionSandbox(options = {}) {
+  const saved = {}
+  for (const key of ['document', 'window', 'MutationObserver', 'IntersectionObserver', 'requestAnimationFrame', 'cancelAnimationFrame']) {
+    saved[key] = globalThis[key]
+  }
+
+  const reads = { total: 0 }
+  const flows = []
+  const frames = []
+  const state = { observers: 0, disconnected: 0, unsubscribed: 0, io: null }
+  let observer = null
+
+  function makeFlow() {
+    const attrs = new Map()
+    return {
+      nodeType: 1,
+      children: [],
+      matches: selector => selector === PROCESS_FLOW_SELECTOR,
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null },
+      setAttribute(name, value) { attrs.set(name, String(value)) },
+      removeAttribute(name) { attrs.delete(name) },
+    }
+  }
+
+  const counted = node => {
+    node.getBoundingClientRect = function () { reads.total += 1; return this.rect }
+    return node
+  }
+
+  class Observer {
+    constructor(fn) { state.observers += 1; this.fn = fn; observer = this }
+    observe() {}
+    disconnect() { state.disconnected += 1 }
+  }
+
+  class FakeIntersectionObserver {
+    constructor(fn, opts) { this.fn = fn; this.options = opts; this.targets = new Set(); state.io = this }
+    observe(target) { this.targets.add(target) }
+    unobserve(target) { this.targets.delete(target) }
+    disconnect() { this.targets.clear() }
+    emit(entries) { this.fn(entries) }
+  }
+
+  globalThis.document = { body: {}, querySelectorAll: () => flows }
+  globalThis.window = Object.assign({ addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) }, options.window || {})
+  globalThis.MutationObserver = Observer
+  globalThis.IntersectionObserver = options.noIO ? undefined : FakeIntersectionObserver
+  globalThis.requestAnimationFrame = fn => { frames.push(fn); return frames.length }
+  globalThis.cancelAnimationFrame = () => {}
+
+  return {
+    flows,
+    makeFlow,
+    counted,
+    reads,
+    frames,
+    state,
+    get observer() { return observer },
+    /** Run every queued frame until the adapter goes idle. */
+    idle() {
+      let guard = 0
+      while (frames.length > 0 && guard < 12) { frames.shift()(); guard += 1 }
+      return guard
+    },
+    restore() {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete globalThis[key]
+        else globalThis[key] = value
+      }
+    },
+  }
+}
+
+test('tool motion tunables come from the host injection, clamped and whitelisted', () => {
+  const savedWindow = globalThis.window
+  try {
+    delete globalThis.window
+    assert.deepEqual(readToolMotionConfig(), { ...TOOL_MOTION_DEFAULTS })
+    globalThis.window = {
+      __CDSH_CONFIG__: { toolMotion: { animate: false, timeLabels: 'nope', maxAnimations: 9000, bogus: 1 } },
+      localStorage: { getItem: () => '{"offscreen":false,"maxAnimations":-4}' },
+    }
+    const tuned = readToolMotionConfig()
+    assert.equal(tuned.animate, false)
+    assert.equal(tuned.offscreen, false)
+    assert.equal(tuned.maxAnimations, 0)
+    assert.equal(tuned.timeLabels, true)
+    assert.equal(tuned.timeSource, true)
+    assert.equal(tuned.enabled, true)
+    assert.equal('bogus' in tuned, false)
+    globalThis.window = { localStorage: { getItem: () => 'not json' } }
+    assert.deepEqual(readToolMotionConfig(), { ...TOOL_MOTION_DEFAULTS })
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+  }
+})
+
+test('the master switch installs no observer, no grid marker and no layout read', () => {
+  const box = motionSandbox({ window: { __CDSH_CONFIG__: { toolMotion: { enabled: false } } } })
+  try {
+    const flow = box.makeFlow()
+    flow.children.push(box.counted(fakeToolRow('call_off')))
+    box.flows.push(flow)
+    const dispose = installToolMotion({}, { getState: () => ({ enabled: true }), subscribe: () => () => {} })
+    assert.equal(box.state.observers, 0)
+    assert.equal(box.reads.total, 0)
+    assert.equal(flow.getAttribute(TOOL_GRID_ATTR), null)
+    assert.equal(typeof dispose, 'function')
+    dispose()
+  } finally {
+    box.restore()
+  }
+})
+
+test('animate:false keeps the grid and removes every layout read and animation', () => {
+  const box = motionSandbox({ window: { __CDSH_CONFIG__: { toolMotion: { animate: false } } } })
+  try {
+    const flow = box.makeFlow()
+    const row = box.counted(fakeToolRow('call_still'))
+    row.closest = () => flow
+    flow.children.push(row)
+    box.flows.push(flow)
+    const dispose = installToolMotion({}, { getState: () => ({ enabled: true }), subscribe: () => () => {} })
+    box.observer.fn([{ type: 'attributes', target: row, attributeName: 'data-state' }])
+    box.idle()
+    assert.equal(flow.getAttribute(TOOL_GRID_ATTR), 'active')
+    assert.equal(box.reads.total, 0)
+    assert.equal(row.calls.length, 0)
+    assert.equal(row.getAttribute(TOOL_MOTION_ATTR), null)
+    dispose()
+    assert.equal(flow.getAttribute(TOOL_GRID_ATTR), null)
+  } finally {
+    box.restore()
+  }
+})
+
+test('flows outside the viewport are observed, then never measured again', () => {
+  const box = motionSandbox()
+  try {
+    const near = box.makeFlow()
+    const far = box.makeFlow()
+    const nearRow = box.counted(fakeToolRow('call_near'))
+    const farRow = box.counted(fakeToolRow('call_far'))
+    nearRow.closest = () => near
+    farRow.closest = () => far
+    near.children.push(nearRow)
+    far.children.push(farRow)
+    box.flows.push(near, far)
+    const dispose = installToolMotion({}, { getState: () => ({ enabled: true }), subscribe: () => () => {} })
+    assert.equal(box.state.io.targets.size, 2)
+    box.idle()
+    assert.equal(box.reads.total, 2, 'the first pass primes both baselines')
+
+    box.state.io.emit([{ target: near, isIntersecting: true }, { target: far, isIntersecting: false }])
+    box.idle()
+    box.reads.total = 0
+    box.observer.fn([{ type: 'attributes', target: farRow, attributeName: 'data-state' }])
+    box.idle()
+    assert.equal(box.reads.total, 1, 'only the visible flow is measured')
+    assert.equal(far.getAttribute(TOOL_GRID_ATTR), 'active', 'the offscreen flow still gets the grid')
+    dispose()
+    assert.equal(box.state.io.targets.size, 0)
+    assert.equal(box.state.disconnected, 1)
+  } finally {
+    box.restore()
+  }
+})
+
+test('timeLabels:false stops the adapter from writing completion clocks', () => {
+  const box = motionSandbox({ window: { __CDSH_CONFIG__: { toolMotion: { timeLabels: false } } } })
+  try {
+    const flow = box.makeFlow()
+    const row = box.counted(fakeToolRow('call_labelled'))
+    row.closest = () => flow
+    flow.children.push(row)
+    box.flows.push(flow)
+    const dispose = installToolMotion({}, { getState: () => ({ enabled: true }), subscribe: () => () => {} })
+    row.setAttribute(TOOL_TIME_ATTR, '23:59')
+    box.observer.fn([{ type: 'attributes', target: row, attributeName: 'data-chat-node-key' }])
+    box.idle()
+    assert.equal(row.getAttribute(TOOL_TIME_ATTR), '23:59')
+    dispose()
+  } finally {
+    box.restore()
+  }
+})
+
+test('maxAnimations caps the animations one flush may start', () => {
+  const box = motionSandbox({ window: { __CDSH_CONFIG__: { toolMotion: { maxAnimations: 1 } } } })
+  try {
+    const flow = box.makeFlow()
+    const first = box.counted(fakeToolRow('call_one'))
+    const second = box.counted(fakeToolRow('call_two'))
+    first.closest = () => flow
+    second.closest = () => flow
+    flow.children.push(first, second)
+    box.flows.push(flow)
+    const dispose = installToolMotion({}, { getState: () => ({ enabled: true }), subscribe: () => () => {} })
+    first.rect = { left: 40, top: 0, width: 100, height: 32 }
+    second.rect = { left: 80, top: 0, width: 100, height: 32 }
+    box.observer.fn([{ type: 'attributes', target: first, attributeName: 'data-state' }])
+    box.idle()
+    assert.equal(first.calls.length + second.calls.length, 1)
+    assert.equal(first.calls.length, 1, 'the budget is spent in document order')
+    dispose()
+  } finally {
+    box.restore()
+  }
+})
+
+test('an unchanged projection keeps the same clock map instead of copying it', () => {
+  const done = new Date(2026, 1, 10, 23, 59, 45).getTime()
+  const settled = { values: () => [{ key: '9:tool-callcall_same', kind: 'tool-call', data: { root: { kind: 'tool-result', time: done } } }] }
+  const first = mergeToolTimes(new Map(), settled)
+  assert.equal(first.size, 1)
+  assert.equal(mergeToolTimes(first, settled), first)
+  const grown = {
+    values: () => [
+      { key: '9:tool-callcall_same', kind: 'tool-call', data: { root: { kind: 'tool-result', time: done } } },
+      { key: '9:tool-callcall_next', kind: 'tool-call', data: { root: { kind: 'tool-result', time: done + 1000 } } },
+    ],
+  }
+  const second = mergeToolTimes(first, grown)
+  assert.notEqual(second, first)
+  assert.equal(second.size, 2)
+  assert.equal(first.size, 1, 'the previous map is never mutated')
 })

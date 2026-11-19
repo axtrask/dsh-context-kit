@@ -108,6 +108,73 @@ function finite(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
+/**
+ * Browser-half tunables for the live adapter. Every key can be changed without
+ * a rebuild — the host half forwards the Cordis row `config.toolMotion` into
+ * `window.__CDSH_CONFIG__`, and `localStorage['cdsh:toolMotion']` overrides it
+ * for a live experiment in DevTools.
+ *
+ *   enabled        master switch; false installs no observer, no CSS work
+ *   animate        false = grid layout + clocks only, zero layout reads
+ *   timeLabels     paint the recorded completion clock on compact chips
+ *   timeSource     subscribe to the chat projection (otherwise clocks stay empty)
+ *   offscreen      skip flows outside the viewport: the long-session fix
+ *   maxAnimations  animation budget per flush (0 = unlimited)
+ */
+export const TOOL_MOTION_DEFAULTS = {
+  enabled: true,
+  animate: true,
+  timeLabels: true,
+  timeSource: true,
+  offscreen: true,
+  maxAnimations: 24,
+}
+
+const TOOL_MOTION_FLAGS = ['enabled', 'animate', 'timeLabels', 'timeSource', 'offscreen']
+const TOOL_MOTION_BUDGET_MAX = 500
+
+/** Merge one primitive-only source into `out`; unknown keys and types are dropped. */
+function applyToolMotionSource(source, out) {
+  if (source === null || typeof source !== 'object') return out
+  for (const key of TOOL_MOTION_FLAGS) {
+    if (typeof source[key] === 'boolean') out[key] = source[key]
+  }
+  const budget = source.maxAnimations
+  if (typeof budget === 'number' && Number.isFinite(budget)) {
+    out.maxAnimations = Math.max(0, Math.min(TOOL_MOTION_BUDGET_MAX, Math.round(budget)))
+  }
+  return out
+}
+
+/**
+ * Resolve the tunables for one mount. Read per install (not at import time) so
+ * a test or a DevTools experiment can change them without a reload of the
+ * module graph. Never throws: junk config keeps the defaults.
+ */
+export function readToolMotionConfig() {
+  const out = {
+    enabled: TOOL_MOTION_DEFAULTS.enabled,
+    animate: TOOL_MOTION_DEFAULTS.animate,
+    timeLabels: TOOL_MOTION_DEFAULTS.timeLabels,
+    timeSource: TOOL_MOTION_DEFAULTS.timeSource,
+    offscreen: TOOL_MOTION_DEFAULTS.offscreen,
+    maxAnimations: TOOL_MOTION_DEFAULTS.maxAnimations,
+  }
+  let scope = null
+  try { scope = typeof window === 'undefined' ? null : window } catch (error) { scope = null }
+  try {
+    const config = scope && scope.__CDSH_CONFIG__
+    if (config && typeof config === 'object') applyToolMotionSource(config.toolMotion, out)
+  } catch (error) { /* optional host injection */ }
+  try {
+    // Read through window so a Node test never touches the global storage shim.
+    const store = scope && scope.localStorage
+    const raw = store && typeof store.getItem === 'function' ? store.getItem('cdsh:toolMotion') : null
+    if (typeof raw === 'string' && raw !== '') applyToolMotionSource(JSON.parse(raw), out)
+  } catch (error) { /* storage can be unavailable or hold junk */ }
+  return out
+}
+
 const EMPTY_NODES = { values: function () { return [] } }
 let ReactRef = null
 
@@ -160,9 +227,16 @@ export function collectToolTimes(nodes) {
  * snapshot must add clocks without erasing ones already observed.
  */
 export function mergeToolTimes(completed, nodes) {
-  const merged = completed instanceof Map ? new Map(completed) : new Map()
-  for (const [key, time] of collectToolTimes(nodes)) merged.set(key, time)
-  return merged
+  const merged = completed instanceof Map ? completed : new Map()
+  let copy = null
+  for (const [key, time] of collectToolTimes(nodes)) {
+    if (merged.get(key) === time && merged.has(key)) continue
+    if (copy === null) copy = new Map(merged)
+    copy.set(key, time)
+  }
+  // Returning the same instance when nothing changed lets the adapter skip a
+  // whole re-stamp pass instead of diffing the DOM for an identical clock map.
+  return copy === null ? merged : copy
 }
 
 export const TOOL_TIME_SESSION_LIMIT = 8
@@ -338,10 +412,27 @@ function boxOf(node) {
   }
 }
 
+let reduceOwner = null
+let reduceQuery = null
+
+/**
+ * The preference is stable for a document, so the MediaQueryList is cached and
+ * only rebuilt when the window object itself changes (tests, remounts). Reading
+ * it per row was a per-cell cost on every flush.
+ */
 function reducedMotion() {
   try {
-    return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const owner = typeof window === 'undefined' ? null : window
+    if (!owner || typeof owner.matchMedia !== 'function') return false
+    if (owner !== reduceOwner) {
+      reduceOwner = owner
+      reduceQuery = null
+    }
+    if (reduceQuery === null) reduceQuery = owner.matchMedia('(prefers-reduced-motion: reduce)')
+    return Boolean(reduceQuery && reduceQuery.matches === true)
   } catch (error) {
+    reduceOwner = null
+    reduceQuery = null
     return false
   }
 }
@@ -383,29 +474,57 @@ function play(node, frames, options) {
   return animation
 }
 
-/**
- * Measure one native process flow and FLIP its existing direct children from
- * their previous boxes. Exported as a small deterministic seam for tests.
- */
-export function reflowToolGrid(flow, previous, options) {
-  const before = previous instanceof Map ? previous : new Map()
-  const next = new Map()
-  const animate = options && options.animate === true && !reducedMotion()
-  const children = flow && flow.children ? Array.from(flow.children) : []
+const BIRTH_FRAMES = [
+  { opacity: 0, transform: 'translate3d(0,8px,0)' },
+  { opacity: 1, transform: 'translate3d(0,0,0)' },
+]
+const BIRTH_OPTIONS = { duration: 180, easing: 'cubic-bezier(.32,.72,0,1)' }
+const MOVE_OPTIONS = { duration: 220, easing: 'cubic-bezier(.32,.72,0,1)' }
 
+/** Spend one slot of a per-flush animation budget. `null` means unlimited. */
+function spend(budget) {
+  if (budget === null) return true
+  if (finite(budget.left) <= 0) return false
+  budget.left -= 1
+  return true
+}
+
+/**
+ * Read the current boxes of a flow's direct children. Reads only, so a caller
+ * can measure every flow first and write afterwards.
+ */
+export function measureToolGrid(flow) {
+  const next = new Map()
+  const children = flow && flow.children ? Array.from(flow.children) : []
   for (const child of children) {
     const now = boxOf(child)
-    if (now === null) continue
-    next.set(child, now)
-    if (!animate) continue
+    if (now !== null) next.set(child, now)
+  }
+  return next
+}
 
+/**
+ * FLIP already-measured children from their previous boxes. Writes only.
+ *
+ * Keeping this separate from `measureToolGrid` is the point of the split: the
+ * previous shape interleaved getBoundingClientRect with setAttribute once per
+ * row, which forces a synchronous layout for every row of every flow on every
+ * mutation batch. The cost then grows with the transcript, which is exactly the
+ * "the page is fine, then it stutters" report.
+ */
+export function animateToolGrid(flow, previous, next, options) {
+  const animate = options && options.animate === true && !reducedMotion()
+  if (!animate || !(next instanceof Map) || next.size === 0) return 0
+  const before = previous instanceof Map ? previous : new Map()
+  const budget = options && typeof options.budget === 'object' && options.budget !== null ? options.budget : null
+  let played = 0
+
+  for (const [child, now] of next) {
     const was = before.get(child)
     if (was === undefined) {
-      if (before.size > 0) {
-        play(child, [
-          { opacity: 0, transform: 'translate3d(0,8px,0)' },
-          { opacity: 1, transform: 'translate3d(0,0,0)' },
-        ], { duration: 180, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'both' })
+      if (before.size > 0 && spend(budget)) {
+        play(child, BIRTH_FRAMES, BIRTH_OPTIONS)
+        played += 1
       }
       continue
     }
@@ -414,13 +533,25 @@ export function reflowToolGrid(flow, previous, options) {
     const dy = was.top - now.top
     const sx = clamp(was.width / now.width, 0.34, 3)
     if (closeEnough(dx) && closeEnough(dy) && closeEnough(sx - 1)) continue
+    if (!spend(budget)) continue
 
     play(child, [
       { transformOrigin: '0 0', transform: 'translate3d(' + dx + 'px,' + dy + 'px,0) scaleX(' + sx + ')' },
       { transformOrigin: '0 0', transform: 'translate3d(0,0,0) scaleX(1)' },
-    ], { duration: 220, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'both' })
+    ], MOVE_OPTIONS)
+    played += 1
   }
 
+  return played
+}
+
+/**
+ * Measure one native process flow and FLIP its existing direct children from
+ * their previous boxes. Exported as a small deterministic seam for tests.
+ */
+export function reflowToolGrid(flow, previous, options) {
+  const next = measureToolGrid(flow)
+  animateToolGrid(flow, previous, next, options)
   return next
 }
 
@@ -455,24 +586,66 @@ function stageDirectAction(node) {
   }
 }
 
+/** Resolve the process flow that owns a node, including the node itself. */
+function closestFlow(node) {
+  if (!node || typeof node !== 'object') return null
+  try {
+    if (typeof node.closest === 'function') {
+      const found = node.closest(PROCESS_FLOW_SELECTOR)
+      if (found) return found
+    }
+    if (typeof node.matches === 'function' && node.matches(PROCESS_FLOW_SELECTOR)) return node
+  } catch (error) { /* detached */ }
+  return null
+}
+
+/** Set the grid marker once instead of re-asserting the same attribute. */
+function markGrid(flow) {
+  try {
+    if (typeof flow.getAttribute === 'function' && flow.getAttribute(TOOL_GRID_ATTR) === 'active') return true
+    flow.setAttribute(TOOL_GRID_ATTR, 'active')
+    return true
+  } catch (error) {
+    return false
+  }
+}
+
 /** Mount the scoped observer. It never opens groups or unhides virtualized rows. */
 export function installToolMotion(ctx, api) {
   if (typeof document === 'undefined' || !document.body || typeof MutationObserver === 'undefined') return function () {}
+  const config = readToolMotionConfig()
+  if (config.enabled === false) return function () {}
 
   let closed = false
   let frame = 0
   let animateNext = false
   let enabled = stateAllowsMotion(api)
   let flows = new Set()
-  let boxes = new Map()
-  let stampedRows = new Set()
+  const boxes = new Map()
+  const stamps = new Map()
+  const dirtyFlows = new Set()
+  let stampsDirty = true
   const timeCache = createToolTimeCache()
   let completedTimes = new Map()
+  let lastNodes = null
   let dropTimeSource = function () {}
+
+  const stagedNodes = new Set()
+  const observedFlows = new Set()
+  const pendingFlows = new Set()
+  const visibleFlows = new Set()
+  let ioReady = false
+  let io = null
 
   function acceptNodes(nodes, owner, sessionId) {
     if (closed) return
+    // React republishes an identical projection on unrelated renders; the merge
+    // is O(nodes) and re-stamping is O(rows), so an identity hit is free.
+    if (nodes !== null && nodes === lastNodes) return
+    lastNodes = nodes
+    const previous = completedTimes
     completedTimes = timeCache.accept(nodes, owner, sessionId)
+    if (completedTimes !== previous) stampsDirty = true
     schedule(false)
   }
 
@@ -482,8 +655,16 @@ export function installToolMotion(ctx, api) {
       for (const node of Array.from(flow.children || [])) {
         node.removeAttribute(TOOL_STAGE_ATTR)
         node.removeAttribute(TOOL_TIME_ATTR)
+        stagedNodes.delete(node)
       }
     } catch (error) { /* detached */ }
+    if (io !== null && observedFlows.delete(flow)) {
+      try { io.unobserve(flow) } catch (error) { /* detached */ }
+    }
+    pendingFlows.delete(flow)
+    visibleFlows.delete(flow)
+    dirtyFlows.delete(flow)
+    stamps.delete(flow)
     const old = boxes.get(flow)
     if (old instanceof Map) {
       for (const node of old.keys()) {
@@ -500,32 +681,73 @@ export function installToolMotion(ctx, api) {
     frame = 0
     if (closed) return
     enabled = stateAllowsMotion(api)
-    const found = enabled ? new Set(Array.from(document.querySelectorAll(PROCESS_FLOW_SELECTOR))) : new Set()
+    const found = enabled ? Array.from(document.querySelectorAll(PROCESS_FLOW_SELECTOR)) : []
+    const foundSet = new Set(found)
     const times = enabled ? completedTimes : new Map()
+    const motionOn = config.animate !== false
+    const animating = motionOn && animateNext
+    const budget = config.maxAnimations > 0 ? { left: config.maxAnimations } : null
 
-    let staged = false
-    const nextStampedRows = new Set()
-    for (const flow of flows) if (!found.has(flow)) dropFlow(flow)
+    // Read phase. Every layout read happens before the first attribute write,
+    // and only flows that can actually be seen are measured.
+    const plan = []
     for (const flow of found) {
       const fresh = !flows.has(flow)
-      try { flow.setAttribute(TOOL_GRID_ATTR, 'active') } catch (error) { continue }
-      syncToolTimestamps(flow, times, nextStampedRows)
-      boxes.set(flow, reflowToolGrid(flow, boxes.get(flow), { animate: animateNext && !fresh }))
-      try {
-        for (const node of Array.from(flow.children || [])) {
-          if (node.getAttribute(TOOL_STAGE_ATTR) !== 'wide') continue
-          node.removeAttribute(TOOL_STAGE_ATTR)
-          staged = true
-        }
-      } catch (error) { /* detached */ }
+      // A flow skipped while offscreen has no usable baseline, so it is
+      // measured once without animation as soon as it enters the viewport.
+      const pending = pendingFlows.delete(flow)
+      const visible = !ioReady || visibleFlows.has(flow)
+      const measure = motionOn && (fresh || pending || (animating && visible))
+      plan.push({
+        flow: flow,
+        next: measure ? measureToolGrid(flow) : null,
+        animate: animating && !fresh && !pending && visible,
+        visible: visible,
+      })
     }
-    for (const row of stampedRows) if (!nextStampedRows.has(row)) writeAttribute(row, TOOL_TIME_ATTR, '')
-    stampedRows = nextStampedRows
-    flows = found
+
+    // Write phase.
+    for (const flow of flows) if (!foundSet.has(flow)) dropFlow(flow)
+
+    let staged = false
+    for (const item of plan) {
+      const flow = item.flow
+      if (!markGrid(flow)) continue
+      if (io !== null && !observedFlows.has(flow)) {
+        observedFlows.add(flow)
+        try { io.observe(flow) } catch (error) { observedFlows.delete(flow) }
+      }
+
+      const restamp = stampsDirty || dirtyFlows.has(flow) || !stamps.has(flow)
+      if (config.timeLabels !== false && item.visible && restamp) {
+        const nextStamps = new Set()
+        syncToolTimestamps(flow, times, nextStamps)
+        const previous = stamps.get(flow)
+        if (previous !== undefined) {
+          for (const row of previous) if (!nextStamps.has(row)) writeAttribute(row, TOOL_TIME_ATTR, '')
+        }
+        stamps.set(flow, nextStamps)
+      }
+
+      if (item.next !== null) {
+        animateToolGrid(flow, boxes.get(flow), item.next, { animate: item.animate, budget: budget })
+        boxes.set(flow, item.next)
+      }
+
+      // Staged direct actions were measured full-width above; releasing the
+      // marker now makes the next frame the full-width -> chip landing FLIP.
+      for (const node of Array.from(flow.children || [])) {
+        if (node.getAttribute(TOOL_STAGE_ATTR) !== 'wide') continue
+        node.removeAttribute(TOOL_STAGE_ATTR)
+        stagedNodes.delete(node)
+        staged = true
+      }
+    }
+
+    dirtyFlows.clear()
+    stampsDirty = false
+    flows = foundSet
     animateNext = false
-    // Measure once while newborn actions occupy the full lane, then remove the
-    // staging marker and measure again on the next frame. The second pass is
-    // the full-width -> one-third FLIP for calls that completed synchronously.
     if (staged) schedule(true)
   }
 
@@ -541,20 +763,25 @@ export function installToolMotion(ctx, api) {
     let relevant = false
     for (const record of records) {
       if (record.type === 'attributes') {
-        const target = record.target
-        try {
-          if (target && typeof target.closest === 'function' && target.closest(PROCESS_FLOW_SELECTOR)) { relevant = true; break }
-        } catch (error) { /* detached */ }
-      } else if (record.type === 'childList') {
-        try {
-          if (record.target && typeof record.target.matches === 'function' && record.target.matches(PROCESS_FLOW_SELECTOR)) {
-            for (const node of Array.from(record.addedNodes || [])) stageDirectAction(node)
-            relevant = true
-            break
-          }
-        } catch (error) { /* detached */ }
-        if (Array.from(record.addedNodes || []).some(includesFlow) || Array.from(record.removedNodes || []).some(includesFlow)) { relevant = true; break }
+        const flow = closestFlow(record.target)
+        if (flow !== null) {
+          dirtyFlows.add(flow)
+          relevant = true
+        }
+        continue
       }
+      if (record.type !== 'childList') continue
+      const owner = closestFlow(record.target)
+      if (owner !== null) dirtyFlows.add(owner)
+      const added = Array.from(record.addedNodes || [])
+      try {
+        if (record.target && typeof record.target.matches === 'function' && record.target.matches(PROCESS_FLOW_SELECTOR)) {
+          for (const node of added) if (stageDirectAction(node)) stagedNodes.add(node)
+          relevant = true
+          continue
+        }
+      } catch (error) { /* detached */ }
+      if (added.some(includesFlow) || Array.from(record.removedNodes || []).some(includesFlow)) relevant = true
     }
     if (relevant) schedule(true)
   })
@@ -578,10 +805,32 @@ export function installToolMotion(ctx, api) {
     return function () {}
   }
 
+  // Offscreen flows still get the grid, they are just never measured and never
+  // animated: on a long transcript that is the difference between "every row of
+  // the session on every batch" and "the rows you can see".
+  if (config.offscreen !== false && typeof IntersectionObserver === 'function') {
+    try {
+      io = new IntersectionObserver(function (entries) {
+        ioReady = true
+        for (const entry of entries) {
+          if (!entry || !entry.target) continue
+          if (entry.isIntersecting === true) {
+            visibleFlows.add(entry.target)
+            pendingFlows.add(entry.target)
+            dirtyFlows.add(entry.target)
+          } else {
+            visibleFlows.delete(entry.target)
+          }
+        }
+        schedule(false)
+      }, { rootMargin: '200px' })
+    } catch (error) { io = null }
+  }
+
   const onResize = function () { schedule(false) }
   try { if (typeof window !== 'undefined') window.addEventListener('resize', onResize, { passive: true }) } catch (error) { /* optional */ }
   const unsubscribe = api && typeof api.subscribe === 'function' ? api.subscribe(function () { schedule(false) }) : null
-  dropTimeSource = registerToolTimeSource(ctx, acceptNodes)
+  dropTimeSource = config.timeSource === false ? function () {} : registerToolTimeSource(ctx, acceptNodes)
   flush()
 
   return function () {
@@ -589,6 +838,15 @@ export function installToolMotion(ctx, api) {
     try { dropTimeSource() } catch (error) { /* already removed */ }
     dropTimeSource = function () {}
     completedTimes = timeCache.clear()
+    lastNodes = null
+    if (io !== null) {
+      try { io.disconnect() } catch (error) { /* already disconnected */ }
+      io = null
+    }
+    observedFlows.clear()
+    pendingFlows.clear()
+    visibleFlows.clear()
+    stagedNodes.clear()
     try { observer.disconnect() } catch (error) { /* already disconnected */ }
     try { if (typeof window !== 'undefined') window.removeEventListener('resize', onResize) } catch (error) { /* optional */ }
     try { if (typeof unsubscribe === 'function') unsubscribe() } catch (error) { /* already removed */ }
@@ -600,7 +858,8 @@ export function installToolMotion(ctx, api) {
     }
     for (const flow of flows) dropFlow(flow)
     flows.clear()
-    for (const row of stampedRows) writeAttribute(row, TOOL_TIME_ATTR, '')
-    stampedRows.clear()
+    for (const rows of stamps.values()) for (const row of rows) writeAttribute(row, TOOL_TIME_ATTR, '')
+    stamps.clear()
+    dirtyFlows.clear()
   }
 }

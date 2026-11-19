@@ -65,7 +65,68 @@ const RESIZE_ATTR = 'data-dsu-resizing'
 const MORPH_MS = 220
 // Implementation note.
 // Implementation note.
-const SYNC_MS = 90
+// Motion-layer tunables. Defaults are the values CDSH ships with; the host half
+// injects `window.__CDSH_CONFIG__.motion` from the `cdsh` row in cordis.patch.yml,
+// and `localStorage['cdsh:motion']` (JSON) overrides it for one browser.
+const MOTION_DEFAULTS = {
+  enabled: true,
+  diagnostics: false,
+  syncMs: 90,
+  syncSlowMs: 600,
+  largeFlowCells: 80,
+  morphCooldownMs: 260,
+  morphMaxConcurrent: 12,
+}
+
+function clampInt(value, fallback, min, max) {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+function readMotionConfig() {
+  const out = {
+    enabled: MOTION_DEFAULTS.enabled,
+    diagnostics: MOTION_DEFAULTS.diagnostics,
+    syncMs: MOTION_DEFAULTS.syncMs,
+    syncSlowMs: MOTION_DEFAULTS.syncSlowMs,
+    largeFlowCells: MOTION_DEFAULTS.largeFlowCells,
+    morphCooldownMs: MOTION_DEFAULTS.morphCooldownMs,
+    morphMaxConcurrent: MOTION_DEFAULTS.morphMaxConcurrent,
+  }
+  const layers = []
+  try {
+    const host = typeof window !== 'undefined' && window !== null ? window.__CDSH_CONFIG__ : undefined
+    if (host !== null && typeof host === 'object') layers.push(host.motion)
+  } catch (e) { /* Implementation note. */ }
+  try {
+    const store = typeof globalThis !== 'undefined' && globalThis !== null ? globalThis.localStorage : undefined
+    const raw = store && typeof store.getItem === 'function' ? store.getItem('cdsh:motion') : null
+    if (typeof raw === 'string' && raw !== '') layers.push(JSON.parse(raw))
+  } catch (e) { /* Implementation note. */ }
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i]
+    if (layer === null || typeof layer !== 'object') continue
+    if (typeof layer.enabled === 'boolean') out.enabled = layer.enabled
+    if (typeof layer.diagnostics === 'boolean') out.diagnostics = layer.diagnostics
+    out.syncMs = clampInt(layer.syncMs, out.syncMs, 16, 5000)
+    out.syncSlowMs = clampInt(layer.syncSlowMs, out.syncSlowMs, out.syncMs, 30000)
+    out.largeFlowCells = clampInt(layer.largeFlowCells, out.largeFlowCells, 4, 100000)
+    out.morphCooldownMs = clampInt(layer.morphCooldownMs, out.morphCooldownMs, 0, 10000)
+    out.morphMaxConcurrent = clampInt(layer.morphMaxConcurrent, out.morphMaxConcurrent, 1, 128)
+  }
+  return out
+}
+
+const MOTION = readMotionConfig()
+const SYNC_MS = MOTION.syncMs
+// Large transcripts must not pay a full read pass on every streaming delta.
+const SYNC_SLOW_MS = MOTION.syncSlowMs
+const FLOW_LARGE = MOTION.largeFlowCells
+// Resize-driven morphs feed their own ResizeObserver; a per-key cooldown and a
+// concurrent cap keep that loop from turning into a livelock.
+const MORPH_COOLDOWN_MS = MOTION.morphCooldownMs
+const MORPH_MAX_CONCURRENT = MOTION.morphMaxConcurrent
 
 // Implementation note.
 let ReactRef = null
@@ -191,7 +252,16 @@ let nodeProbe = '-'
 
 
  */
+// Diagnostics write attributes on <html>. Every such write invalidates style for the whole
+// document, and the string contains a changing counter, so it forced a full style+dirty-layout
+// pass on every sync tick. Keep them writable for a live debugger, but off by default.
+function diagEnabled() {
+  if (MOTION.diagnostics === true) return true
+  try { return window.__DSU_DIAG === true } catch (e) { return false }
+}
+
 function note(name, text) {
+  if (!diagEnabled()) return
   try {
     if (typeof document !== 'undefined' && document !== null && document.documentElement) {
       document.documentElement.setAttribute(name, text)
@@ -199,7 +269,7 @@ function note(name, text) {
   } catch (e) { /* Implementation note. */ }
 }
 
-function diag(text) { note('data-dsu-diag', text) }
+function diag(text) { if (diagEnabled()) note('data-dsu-diag', text) }
 
 function countKeys(obj) {
   let n = 0
@@ -228,6 +298,8 @@ const kidWatched = new Set()
 const morphRuns = new Map()
 let morphToken = 0
 /* Implementation note. */
+const morphCooldown = new Map()
+/* Implementation note. */
 let landingActive = null
 const landingQueue = []
 let landingToken = 0
@@ -240,12 +312,28 @@ let lastFlowHeight = 0
 let flowRememberFrame = 0
 
 /* Implementation note. */
+let motionQuery = null
+let motionQueryFn = null
+let motionQueryReduced = false
+
 function motionAllowed() {
+  if (MOTION.enabled === false) return false
   try {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
     if (typeof document !== 'undefined' && document.documentElement !== null && document.documentElement.hasAttribute(RESIZE_ATTR)) return false
-    return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  } catch (e) { return false }
+    // One MediaQueryList per platform function: matchMedia is called once per function identity
+    // instead of once per cell, and the change event keeps the answer live.
+    if (motionQuery === null || motionQueryFn !== window.matchMedia) {
+      const query = window.matchMedia('(prefers-reduced-motion: reduce)')
+      motionQuery = query
+      motionQueryFn = window.matchMedia
+      motionQueryReduced = query.matches === true
+      const onChange = function (event) { motionQueryReduced = event.matches === true }
+      if (typeof query.addEventListener === 'function') query.addEventListener('change', onChange)
+      else if (typeof query.addListener === 'function') query.addListener(onChange)
+    }
+    return !motionQueryReduced
+  } catch (e) { motionQuery = null; motionQueryFn = null; return false }
 }
 
 /* Implementation note.
@@ -334,11 +422,14 @@ function lifecycleState(cell) {
 
 function chipped(chip) {
   if (chip.getAttribute(EXEC_ATTR) === EXEC_CURRENT) return false
+  // Kind first: this is a single attribute read, while lifecycleRow/querySelectorAll below
+  // are selector scans that must not run for a whole transcript on every sync tick.
+  const kind = chip.getAttribute('data-chat-flow-kind')
+  if (kind !== 'tool-call' && kind !== 'assistant-step' && kind !== 'context') return false
   const row = lifecycleRow(chip)
   if (row === null || hasExpandedDisclosure(chip)) return false
   const expanded = row.getAttribute('aria-expanded')
   if (isBashLifecycleRow(row) ? expanded === 'true' : expanded !== 'false') return false
-  const kind = chip.getAttribute('data-chat-flow-kind')
   if (kind === 'context') return chip.querySelector('[data-state]') === null
   if (kind !== 'tool-call' && kind !== 'assistant-step') return false
   if (kind === 'assistant-step' && chip.querySelector('[class*="markdown"]') !== null) return false
@@ -894,9 +985,11 @@ function queueLanding(cell, key, animate) {
 }
 
 /** Mark the real native wrappers; no clone, placeholder, portal or CSS order is involved. */
-function syncExecution(flow, animate) {
+function syncExecution(flow, animate, cells) {
   if (flow === null) return
-  const kids = flow.children
+  // Scoped callers pass only the cells their mutation batch touched. A whole-flow pass
+  // remains for the first mount and for flow replacement.
+  const kids = cells === undefined || cells === null ? flow.children : cells
   for (let i = 0; i < kids.length; i++) {
     const cell = kids[i]
     if (cell.nodeType !== 1) continue
@@ -920,7 +1013,23 @@ function syncExecution(flow, animate) {
 
 
  */
-function morphCells(kids, animate) {
+function motionCapReached() {
+  return morphRuns.size >= MORPH_MAX_CONCURRENT;
+}
+
+/** A resize caused by our own transition must not restart the same morph. */
+function morphCooldownActive(key) {
+  const now = Date.now()
+  const last = morphCooldown.get(key)
+  if (last !== undefined && now - last < MORPH_COOLDOWN_MS) return true
+  morphCooldown.set(key, now)
+  if (morphCooldown.size > 512) {
+    for (const entry of morphCooldown) if (now - entry[1] > 4000) morphCooldown.delete(entry[0])
+  }
+  return false
+}
+
+function morphCells(kids, animate, flow) {
   if (!animate || typeof window === 'undefined') return
   for (let i = 0; i < kids.length; i++) {
     const cell = kids[i]
@@ -933,19 +1042,20 @@ function morphCells(kids, animate) {
     if (was === undefined || was.h <= 0.5) {
       const natural = resting(cell, now)
       if (natural.h <= 0.5) { cellRects.delete(key); continue }
-      if (cell.getAttribute(EXEC_ATTR) === EXEC_CURRENT && runningAction(cell)) startBirth(cell, key, now)
+      if (cell.getAttribute(EXEC_ATTR) === EXEC_CURRENT && runningAction(cell) && !motionCapReached()) startBirth(cell, key, now)
       else cellRects.set(key, natural)
       continue
     }
-    if (was.chip !== now) startMorph(cell, key, was, now)
+    if (was.chip !== now && !motionCapReached()) startMorph(cell, key, was, now)
     was.chip = now
   }
   // Implementation note.
   // Implementation note.
-  if (cellRects.size > kids.length * 2 + 8) {
+  const all = flow !== undefined && flow !== null ? flow.children : kids
+  if (cellRects.size > all.length * 2 + 8) {
     const alive = new Set()
-    for (let i = 0; i < kids.length; i++) {
-      const key = kids[i].nodeType === 1 ? kids[i].getAttribute('data-chat-flow-key') || '' : ''
+    for (let i = 0; i < all.length; i++) {
+      const key = all[i].nodeType === 1 ? all[i].getAttribute('data-chat-flow-key') || '' : ''
       if (key.length > 0) alive.add(key)
     }
     for (const key of Array.from(cellRects.keys())) if (!alive.has(key)) cellRects.delete(key)
@@ -960,27 +1070,35 @@ function morphCells(kids, animate) {
 
 
  */
-function kidObserve(flow) {
+function kidObserve(flow, added) {
   if (flow === null || typeof ResizeObserver !== 'function') return flow
   if (kidObs === null) kidObs = new ResizeObserver(kidResize)
   observeFlow(flow)
-  const kids = flow.children
-  for (let i = 0; i < kids.length; i++) {
-    const kid = kids[i]
+  // A full sweep happens on mount only; a streaming batch registers just its own new cells.
+  const list = added === undefined ? flow.children : added
+  for (let i = 0; i < list.length; i++) {
+    const kid = list[i]
     if (kid.nodeType !== 1 || kidWatched.has(kid)) continue
     kidWatched.add(kid)
     kidObs.observe(kid)
   }
+  return flow
+}
+
+/** Detached cells are pruned only on batches that actually removed nodes. */
+function sweepKids() {
+  if (kidObs === null) return
   for (const kid of kidWatched) {
     if (kid.isConnected) continue
     kidWatched.delete(kid)
     kidObs.unobserve(kid)
   }
-  return flow
 }
 
 /* Implementation note. */
 function kidResize(entries) {
+  // One media query per batch instead of one per resized cell.
+  const canAnimate = motionAllowed()
   for (let i = 0; i < entries.length; i++) {
     const kid = entries[i].target
     const key = kid.getAttribute('data-chat-flow-key') || ''
@@ -992,13 +1110,15 @@ function kidResize(entries) {
     const box = kid.getBoundingClientRect()
     if (box.height <= 0.5) { cellRects.delete(key); continue }
     if ((was === undefined || was.h <= 0.5) && kid.getAttribute(EXEC_ATTR) === EXEC_CURRENT && runningAction(kid)) {
-      startBirth(kid, key, now)
+      if (motionCapReached() || morphCooldownActive(key)) cellRects.set(key, resting(kid, now))
+      else startBirth(kid, key, now)
       continue
     }
     // Implementation note.
     // Implementation note.
-    if (was !== undefined && actionCell(kid) && motionAllowed() && was.h - box.height >= 8) {
-      startMorph(kid, key, was, now)
+    if (was !== undefined && actionCell(kid) && canAnimate && was.h - box.height >= 8) {
+      if (motionCapReached() || morphCooldownActive(key)) cellRects.set(key, resting(kid, now))
+      else startMorph(kid, key, was, now)
       continue
     }
     cellRects.set(key, resting(kid, now))
@@ -1068,20 +1188,29 @@ function writeAttr(node, name, value) {
   if (node.getAttribute(name) !== value) node.setAttribute(name, value)
 }
 
+/** First meaningful pass over a fresh flow: observers, execution lane, morphs and births. */
+function primeFlow(flow) {
+  if (flow === null) return
+  const animate = motionAllowed()
+  observeFlow(flow)
+  syncExecution(flow, animate)
+  morphCells(flow.children, animate, flow)
+  kidObserve(flow)
+}
+
 function syncTimes(nodes) {
   if (typeof document === 'undefined' || document === null) return
-  syncRuns += 1
+  if (diagEnabled()) syncRuns += 1
   const flow = document.querySelector(FLOW_SELECTOR)
   if (flow === null) { diag('sync#' + syncRuns + ' ' + seatState + ' flow:0'); return }
-  if (observedFlow !== null && observedFlow !== flow) kidDetach()
+  // A replaced flow primes itself once; steady-state ticks only refresh row labels.
+  if (observedFlow !== flow) {
+    if (observedFlow !== null) kidDetach()
+    primeFlow(flow)
+  }
   const times = collectTimes(nodes)
   const kids = flow.children
-  // Implementation note.
-  const animate = motionAllowed()
-  syncExecution(flow, animate)
-  morphCells(kids, animate)
-  kidObserve(flow)
-  diag('sync#' + syncRuns + ' ' + seatState + ' flow:1 calls:' + countKeys(times.calls) + ' steps:' + countKeys(times.steps) + ' chips:' + kids.length + ' | ' + nodeProbe + ' | steps:' + Object.keys(times.steps).slice(0, 3).join(',') + ' | dom:' + domStepKeys(kids))
+  if (diagEnabled()) diag('sync#' + syncRuns + ' ' + seatState + ' flow:1 calls:' + countKeys(times.calls) + ' steps:' + countKeys(times.steps) + ' chips:' + kids.length + ' | ' + nodeProbe + ' | steps:' + Object.keys(times.steps).slice(0, 3).join(',') + ' | dom:' + domStepKeys(kids))
   // Implementation note.
   // Implementation note.
   // Implementation note.
@@ -1163,8 +1292,10 @@ function TimeRowEntry(props) {
   if (React === null) return null
   const seat = props !== null && typeof props === 'object' ? props : {}
   const useChat = typeof seat.useChat === 'function' ? seat.useChat : null
-  seatState = 'react:' + (React !== null ? 1 : 0) + ' seat:' + (useChat !== null ? 1 : 0) + ' keys:' + Object.keys(seat).join(',')
-  note('data-dsu-seat', seatState)
+  if (diagEnabled()) {
+    seatState = 'react:' + (React !== null ? 1 : 0) + ' seat:' + (useChat !== null ? 1 : 0) + ' keys:' + Object.keys(seat).join(',')
+    note('data-dsu-seat', seatState)
+  }
   const nodes = useChat === null ? EMPTY_NODES : useChat(pickNodes)
   // Implementation note.
   // Implementation note.
@@ -1208,35 +1339,86 @@ function TimeRowEntry(props) {
       return next
     }
 
-    function onMutations(records) {
-      const live2 = ensureObservedFlow()
-      if (live2 !== null) {
-        syncExecution(live2, motionAllowed())
-        kidObserve(live2)
+    /** True while every mutation of the batch still landed inside the flow we already observe. */
+    function flowHoldsBatch(records) {
+      const flow = mutationFlow
+      if (flow === null || flow.isConnected === false) return false
+      const contains = typeof flow.contains === 'function' ? flow.contains : null
+      for (let i = 0; i < records.length; i++) {
+        const node = records[i].target
+        if (node === flow || (contains !== null && contains.call(flow, node))) continue
+        return false
       }
-      // Lifecycle state is handled in the same microtask; slower row labels remain throttled.
-      let urgent = false
-      for (let i = 0; i < records.length && !urgent; i++) {
+      return true
+    }
+
+    /**
+     * Only the keyed cells whose own subtree the batch touched. A whole-flow pass stays for
+     * mount and flow replacement; streaming one token must not rescan the whole transcript.
+     */
+    function touchedCells(records, flow) {
+      const cells = []
+      const seen = new Set()
+      let removed = false
+      for (let i = 0; i < records.length; i++) {
         const record = records[i]
-        if (record.type === 'attributes') urgent = true
-        else if (live2 !== null && record.target === live2) urgent = true
-        else if (record.type === 'childList' && live2 !== null) {
-          const target = record.target.nodeType === 1 ? record.target : record.target.parentElement
-          const owner = target !== null && typeof target.closest === 'function' ? target.closest('[data-chat-flow-key]') : null
-          const key = owner !== null ? owner.getAttribute('data-chat-flow-key') || '' : ''
-          const was = key.length > 0 ? cellRects.get(key) : undefined
+        if (record.type === 'childList' && record.removedNodes !== null && record.removedNodes.length > 0) removed = true
+        const raw = record.target
+        const target = raw.nodeType === 1 ? raw : raw.parentElement
+        if (target === null) continue
+        if (target === flow) {
+          const added = record.addedNodes
+          if (added === null) continue
+          for (let j = 0; j < added.length; j++) {
+            const node = added[j]
+            if (node.nodeType !== 1 || node.parentElement !== flow || seen.has(node)) continue
+            if (node.getAttribute('data-chat-flow-key') === null) continue
+            seen.add(node)
+            cells.push(node)
+          }
+          continue
+        }
+        const owner = typeof target.closest === 'function' ? target.closest('[data-chat-flow-key]') : null
+        if (owner === null || owner.parentElement !== flow || seen.has(owner)) continue
+        seen.add(owner)
+        cells.push(owner)
+      }
+      return { cells: cells, removed: removed }
+    }
+
+    function onMutations(records) {
+      const live2 = flowHoldsBatch(records) ? mutationFlow : ensureObservedFlow()
+      const animate = motionAllowed()
+      let touched = null
+      let urgent = false
+      if (live2 !== null) {
+        const scan = touchedCells(records, live2)
+        touched = scan.cells
+        if (touched.length > 0) syncExecution(live2, animate, touched)
+        if (scan.removed) sweepKids()
+        for (let i = 0; i < records.length; i++) {
+          if (records[i].type === 'attributes' || records[i].target === live2) { urgent = true; break }
+        }
+        if (!urgent) {
           // ChatNodeSeat may arrive empty and receive its card in a nested commit. That first
           // meaningful footprint is urgent; ordinary streaming into an established card is not.
-          if (owner !== null && owner.parentElement === live2 && (was === undefined || was.h <= 0.5)) urgent = true
+          for (let i = 0; i < touched.length; i++) {
+            const key = touched[i].getAttribute('data-chat-flow-key') || ''
+            const was = key.length > 0 ? cellRects.get(key) : undefined
+            if (was === undefined || was.h <= 0.5) { urgent = true; break }
+          }
         }
+        if (urgent) morphCells(touched.length > 0 ? touched : live2.children, animate, live2)
+        if (touched.length > 0) kidObserve(live2, touched)
       }
-      if (urgent && live2 !== null) morphCells(live2.children, motionAllowed())
+      // Lifecycle state is handled in the same microtask; slower row labels remain throttled.
       if (syncTimer !== 0) return
+      const slow = live2 !== null && live2.children.length > FLOW_LARGE
       syncTimer = window.setTimeout(function () {
         syncTimer = 0
         lastSync = Date.now()
         syncLabels(live.current, true)
-      }, Math.max(0, SYNC_MS - (Date.now() - lastSync)))
+      }, Math.max(0, (slow ? SYNC_SLOW_MS : SYNC_MS) - (Date.now() - lastSync)))
     }
 
     if (typeof MutationObserver === 'function') {
@@ -1244,8 +1426,20 @@ function TimeRowEntry(props) {
       ensureObservedFlow()
       // A tiny identity observer survives an absent/replaced flow. It never inspects attributes;
       // the detailed observer above remains scoped to the live chat-flow.
-      rootObserver = new MutationObserver(function () {
+      rootObserver = new MutationObserver(function (records) {
         const before = mutationFlow
+        if (before !== null && before.isConnected !== false) {
+          // Batches that stay inside the flow cannot change its identity; skip the global query.
+          let outside = false
+          const contains = typeof before.contains === 'function' ? before.contains : null
+          for (let i = 0; i < records.length; i++) {
+            const node = records[i].target
+            if (node === before || (contains !== null && contains.call(before, node))) continue
+            outside = true
+            break
+          }
+          if (!outside) return
+        }
         const next = ensureObservedFlow()
         if (next !== before && next !== null) syncLabels(live.current, true)
       })

@@ -25,7 +25,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "node scripts/build.mjs --check && node scripts/check-publication.mjs",
-    "test": "node --test test/enhancements.test.mjs test/faithful-layout.test.mjs test/panel.test.mjs test/runtime.test.mjs test/studio.test.mjs test/tool-motion.test.mjs test/workspace-model.test.mjs",
+    "test": "node --test test/enhancements.test.mjs test/faithful-layout.test.mjs test/panel.test.mjs test/runtime.test.mjs test/studio.test.mjs test/times-motion.test.mjs test/tool-motion.test.mjs test/workspace-model.test.mjs",
     "test:builder": "node scripts/build.mjs --selftest",
     "test:native": "node scripts/check-native-contracts.mjs",
     "verify": "node scripts/check-publication.mjs",
