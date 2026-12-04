@@ -208,7 +208,7 @@ ok('both served stylesheets keep their rules and browser escape layers', () => {
   const css = runInNewContext(SCRIPT.slice(start, end) + '\ncss.textContent;', {
     document: { createElement: () => ({}) }
   });
-  const { pinCss } = panelConsts(SCRIPT, ['pinCss']);
+  const { pinCss } = panelConsts(SCRIPT, ['POINTER_FOCUS_ATTR', 'pinCss']);
   for (const [name, text] of [['panel', css], ['pencil', pinCss]]) {
     assert.ok(text.includes('\n'), `${name} CSS lost its line separators`);
     assert.ok(!text.includes('\\n'), `${name} CSS contains literal backslash-n instead of newlines`);
@@ -222,10 +222,18 @@ ok('both served stylesheets keep their rules and browser escape layers', () => {
   // The explicit icon toolbar floats over its block: no resting box, no layout shift.
   assert.ok(pinCss.startsWith(':host { position: absolute;'), 'the action toolbar must not occupy message flow');
   assert.ok(pinCss.includes('pointer-events: none'), 'the resting toolbar must not intercept text gestures');
-  assert.ok(pinCss.includes(':host(:focus-within), :host([data-hover]), :host([data-editing])'),
-    'hover, keyboard focus, and editing must be the only ways to reveal the toolbar');
+  assert.ok(pinCss.includes(':host(:focus-within:not([data-ctxkit-pointer-focus])), :host([data-hover]), :host([data-editing])'),
+    'hover, keyboard focus, and editing must be the only ways to reveal the toolbar; pointer focus is not one of them');
   assert.ok(pinCss.includes('min-height: 44px; min-width: 44px;'));
-  assert.ok(pinCss.includes('@media (hover: none)'), 'touch has no hover, so its controls must stay available');
+  assert.ok(pinCss.includes('@media (hover: none), (pointer: coarse) { :host { opacity: 1; pointer-events: auto; } }'),
+    'touch has no hover, so its controls must stay available');
+  // The toolbar is lifted over the top edge of its block, never over the first line of text, and a
+  // touch toolbar (always visible) joins the flow after the text instead of floating over it.
+  assert.ok(pinCss.includes('inset: calc(var(--ctxkit-lift, 0px) * -1) 0 auto auto'),
+    'the floating toolbar no longer rises above the block it edits');
+  assert.match(pinCss,
+    /@media \(hover: none\), \(pointer: coarse\) \{ :host\(\[data-ctxkit-pencil\]:not\(\[data-editing\]\)\) \{[^}]*position: relative;[^}]*inset: auto;/u,
+    'a touch toolbar must stay in the flow after its text instead of covering it');
   assert.match(pinCss, /:host\(\[data-editing\]\) \{[^}]*position: relative;[^}]*background: transparent;/u,
     'the inline editor must return to document flow while editing');
   assert.ok(!pinCss.includes('var(--studio-panel') && !pinCss.includes('var(--studio-shadow'),
@@ -1248,7 +1256,7 @@ ok('editable regions leave pointer hover native while keeping keyboard focus vis
     && selector === 'style[data-ctxkit-affordance]' && child.hasAttribute('data-ctxkit-affordance')) || null;
   globalThis.__ctxkitAffordanceDocument = { head, createElement: (tag) => fakeElement(tag) };
   const { EDIT_ATTR, AFFORDANCE_ATTR, DELETE_ACTION_ATTR, DELETE_REGION_ATTR, DELETE_STRIP_ATTR, DELETE_HOVER_ATTR, installAffordance, markRegion, unmarkRegion, pinAt } = panelConsts(injectEditor(PAGE), [
-    'FLOW_SELECTOR', 'PENCIL_ATTR', 'DELETE_ACTION_ATTR', 'DELETE_REGION_ATTR', 'DELETE_STRIP_ATTR', 'DELETE_HOVER_ATTR', 'HIDDEN_TURN_ATTR', 'EDIT_ATTR', 'AFFORDANCE_ATTR', 'installAffordance',
+    'FLOW_SELECTOR', 'PENCIL_ATTR', 'DELETE_ACTION_ATTR', 'DELETE_REGION_ATTR', 'DELETE_STRIP_ATTR', 'DELETE_HOVER_ATTR', 'HIDDEN_TURN_ATTR', 'POINTER_FOCUS_ATTR', 'EDIT_ATTR', 'AFFORDANCE_ATTR', 'installAffordance',
     'regionOwners', 'markRegion', 'unmarkRegion', 'pinAt'
   ], 'const document = globalThis.__ctxkitAffordanceDocument;');
   installAffordance();
@@ -1261,8 +1269,21 @@ ok('editable regions leave pointer hover native while keeping keyboard focus vis
     'the plugin still paints a second pointer-hover outline');
   assert.doesNotMatch(affordance, /box-shadow/u, 'the plugin still adds a pointer-hover glow');
   assert.match(affordance,
-    /\[data-chat-flow\] \[data-chat-flow-key\]:has\(\[data-ctxkit-pencil\]:focus-within\) \[data-ctxkit-edit\] \{ outline: 2px solid/u,
-    'keyboard focus no longer identifies the editable region');
+    /\[data-chat-flow\] \[data-chat-flow-key\]:has\(\[data-ctxkit-pencil\]:focus-within:not\(\[data-ctxkit-pointer-focus\]\)\) \[data-ctxkit-edit\] \{ outline: 2px solid/u,
+    'keyboard focus no longer identifies the editable region, or pointer focus paints it');
+  // A closing editor hands focus back to its toolbar control. For a mouse reader that focus is
+  // pointer focus and must leave neither the ring nor the revealed delete controls behind.
+  assert.match(affordance,
+    new RegExp('\\[' + DELETE_ACTION_ATTR + '\\]:focus-within:not\\(\\[data-ctxkit-pointer-focus\\]\\)\\s*\\{[^}]*opacity:\\s*1\\s*!important', 'u'),
+    'keyboard focus no longer reveals a destructive host, or pointer focus keeps it open');
+  // A host that found no native action strip must add no resting height on a fine pointer; touch,
+  // which has no hover to reveal a floating icon, keeps the in-flow icons.
+  assert.match(affordance,
+    new RegExp('@media \\(hover: hover\\) and \\(pointer: fine\\) \\{\\s*\\[' + DELETE_ACTION_ATTR + '\\]:not\\(\\[data-native-strip\\]\\) \\{[^}]*margin: calc\\(4px - var\\(--ctxkit-gap, 0px\\)\\) 0 -32px !important', 'u'),
+    'a fallback destructive host leaves a blank band under its message');
+  assert.match(affordance,
+    new RegExp('@media \\(hover: none\\), \\(pointer: coarse\\) \\{ \\[' + DELETE_ACTION_ATTR + '\\] \\{ opacity: 1 !important', 'u'),
+    'touch destructive hosts must stay visible without hover');
   assert.doesNotMatch(affordance, new RegExp('\\[' + DELETE_STRIP_ATTR + '\\]\\s*\\{', 'u'),
     'Context Kit still changes the shell-owned native action strip');
   assert.match(
@@ -1376,7 +1397,7 @@ ok('a direct human row keeps distinct delete-turn and truncate-after actions wit
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1422,7 +1443,7 @@ ok('an unmatched visible user row does not expose unusable destructive controls'
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
+    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitUnavailableActionDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1462,7 +1483,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1786,7 +1807,11 @@ function fakeElement(tag) {
     shadowRoot: null,
     parentNode: null,
     isConnected: false,
-    style: { position: '' },
+    style: {
+      position: '',
+      setProperty(name, value) { element.style[name] = String(value); },
+      removeProperty(name) { delete element.style[name]; }
+    },
     className: '',
     textContent: '',
     title: '',
@@ -2874,7 +2899,7 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
   };
   const { STATE, decorateTranscript, pinCss } = panelConsts(script, [
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
-    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
+    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',
@@ -2999,7 +3024,7 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
   };
   const { STATE, decorateTranscript } = panelConsts(script, [
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
-    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
+    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',

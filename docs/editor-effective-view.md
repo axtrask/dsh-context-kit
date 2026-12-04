@@ -319,7 +319,9 @@ This follow-up did not restart DSH or modify any live conversation.
 
 The optional browser check accepts `EDITOR_PLAYWRIGHT_MODULE` and
 `EDITOR_BROWSER_PATH`; it is not a new mandatory package dependency.
-`EDITOR_CASE` optionally filters scenario names by a regular expression.
+`EDITOR_CASE` optionally filters scenario names by a regular expression. The kept-green
+groups have their own flags: `--history-deletion` and `--live-visuals` (combinable).
+`EDITOR_SHOW_FALSIFIED=1` prints what each falsification case saw.
 
 Authenticated DevTools checks used only the newly created **DSH editor live
 isolated test** conversation. User and assistant V1 -> V2 -> V3 edits reached the
@@ -470,3 +472,68 @@ host still serves the old panel script. This host-cached fix requires the user's
 next DSH restart followed by a page reload; a page reload alone is insufficient.
 No user server was restarted and no live settings, messages or clipboard contents
 were changed.
+
+## Live Visual Defects
+
+A pass in a real DSH Chat page (desktop width, a 390px touch emulation and the light
+theme) found defects that the shared browser fixture cannot show: its user bubble is a
+bare full-width block, its pointer is synthetic and it has no attachments. Every defect
+below has a guard in the `Live visuals` group of `scripts/check-edit-panel-browser.mjs`
+(`npm run test:edit-history:browser-visuals`). Each guard also has a falsification case
+that serves the panel with the defect put back and requires the guard to reject it with
+an assertion, so a guard that only times out or passes cannot hide a regression.
+
+- **Second editor next to the original.** The in-place editor hides the inner textarea
+  and the action row of the shared row. Without `textarea` in that hide rule a second
+  "mini projection" editor shows under the bubble that is being edited in place while
+  the original stays where it was. The rule is correct in the shipped panel and is
+  pinned by a guard and a falsification case, so it cannot be dropped again unnoticed.
+- **Attachments.** A user message with an image or a file has several targets, and the
+  editor treated that as ambiguous and fell back to a second textarea under the
+  untouched bubble, with a red "Unavailable" note for the attachment. Attachments render
+  beside the bubble, never inside it, so only the remaining text targets decide whether
+  the message is edited in place, and the note no longer lists images or files.
+- **Embedded controls.** The test that tells a native code-banner Copy button from other
+  embedded controls returned "decoration" for every embedded image or button, so an
+  answer holding one was rewritten in place and the control was lost. Only the verified
+  code banner is decoration again.
+- **Leftovers after Cancel or Save.** The in-place editor forced a `min-width` on the
+  block and never restored it. The toolbar also kept a stale hover mark: the pointer
+  last sat on the editor's own buttons, and a node removed under a still pointer never
+  reports a mouse leave, so the toolbar stayed open above the bubble. Both are cleared.
+- **Action row.** The compact Cancel/Save row shrank to the width of its buttons and sat
+  at the left under the editor, and a refusal note was squeezed into the same column. The
+  editor host now fills the toolbar slot, so the row ends at the editor's right edge.
+- **Toolbar over the text.** The hover toolbar covered the end of the first line of a
+  short user bubble or answer. It now straddles the top edge of its block (a `--ctxkit-lift`
+  offset computed from the block's top padding) and overlaps only padding.
+  On touch (`hover: none` or a coarse pointer) the toolbar is always visible, so it sits
+  in the flow after the text instead of over it.
+- **Row-local delete controls.** Where a message has no native action strip, the delete
+  controls fell back into the message body as invisible 28px rows and left a blank gap
+  under the text. On a fine pointer they now overlay the next row and add no resting height;
+  on touch they stay in the flow and visible.
+- **Focus ring after a mouse close.** Closing the editor with the mouse returns focus to
+  the pencil, and `:focus-within` kept the toolbar open and the orange ring around the
+  block until the next click elsewhere. Focus is now classified on `focusin` with
+  `:focus-visible`; only keyboard focus shows the toolbar and the ring.
+- **Smaller defects.** The History panel scrollbar followed the light default instead of
+  the dark page (`all: initial` reset `color-scheme`). The block deletion dialog offered
+  "Keep editing", which is the discard wording, instead of "Cancel".
+
+One report was not reproduced and nothing was changed for it: an unprompted "Discard
+changes?" dialog once appeared while a dirty in-place editor was open as another turn
+arrived. The code path that moves a dirty draft into the History panel when its Chat
+block is replaced is the likely source; it is left as is until it can be reproduced.
+
+The legacy browser scenarios outside the `History deletion` and `Live visuals` groups
+open editors through a synthetic click the panel no longer honours, and fail the same
+way on the previous commit. `scripts/test-edit-turn-shells.mjs` and
+`scripts/test-command-argument-gate.mjs` also fail on the previous commit and were not
+touched.
+
+These changes live in `PANEL_SCRIPT`, which the host evaluates once at import. They reach
+a page only after the user restarts DSH and reloads; a page reload alone serves the old
+panel. The live checks used one existing test conversation: they sent a few short prompts
+(one with an image), saved edits to two of its messages and deleted and restored one
+answer. No setting, preset or other conversation was changed, and DSH was not restarted.

@@ -42,7 +42,7 @@ const assistantRow = (seq = 15) => `<div data-chat-flow-key="14:assistant-step${
 const assistantTail = (seq = 15) => `<div data-chat-flow-key="9:turn-tail${seq}" data-chat-flow-kind="turn-tail" data-chat-turn="${seq}"><div data-slot="conversation.chat.node" style="display:contents"><div class="xzv4MW_actions TS9iAW_actions"><button data-native-tail-copy>Native assistant copy</button></div></div></div>`;
 const markup = () => `<!doctype html><meta charset="utf-8"><style>body{margin:0;font:14px system-ui}main{max-width:850px;margin:auto;padding:16px} [data-chat-flow-key]{position:relative;padding:12px;margin:8px 0;border:1px solid #ccc} .Sixlwa_userStack{display:flex;flex-direction:column}.hWmORq_body{display:flex;flex-direction:column;gap:16px}.xzv4MW_actions{display:flex;align-items:center;gap:4px}.lcKema_summaryText{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lcKema_thinkBody{padding:4px 0 4px 22px;font-size:13px;line-height:20px;white-space:pre-wrap;word-break:break-word}img{width:16px;height:16px}</style><main><button id="outside-focus">Outside control</button><div data-chat-flow><div data-slot="conversation.chat.flow">${userRow()}${assistantRow()}${assistantTail()}</div></div><div data-trajectory-scroll><div data-chat-flow><div data-slot="conversation.chat.flow">${userRow()}${assistantRow()}${assistantTail()}</div></div></div><div data-chat-flow-key="14:assistant-step15:1" data-chat-flow-kind="assistant-step" id="outside">NOT CHAT</div></main><div id="dsh-context-kit-editor"></div>`;
 
-async function boot(page, current = 'A', mount = true) {
+async function boot(page, current = 'A', mount = true, panelScript = createPanelScript('/ctxkit.edit')) {
   await page.evaluate(current => {
     let snapshot = { current };
     const listeners = new Set();
@@ -164,10 +164,12 @@ async function boot(page, current = 'A', mount = true) {
   }, current);
   if (clientScript) await page.addScriptTag({ content: clientScript });
   if (mount) await page.evaluate(() => window.mountClient());
-  await page.addScriptTag({ type: 'module', content: createPanelScript('/ctxkit.edit') });
+  await page.addScriptTag({ type: 'module', content: panelScript });
 }
 
-async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mount = true, hasTouch = false } = {}) {
+// `panelScript` lets a case serve a deliberately broken copy of the panel, which is how a guard
+// proves it can fail: the same assertions must reject the old defect.
+async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mount = true, hasTouch = false, panelScript } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, hasTouch, permissions: ['clipboard-read', 'clipboard-write'] });
   const errors = [];
   context.on('page', page => {
@@ -221,7 +223,7 @@ async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mou
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ result: { ok: true, value } }) });
   });
   await page.goto('https://editor.invalid/');
-  await boot(page, 'A', mount);
+  await boot(page, 'A', mount, panelScript);
   const panel = page.locator('#dsh-context-kit-editor');
   const row = seq => panel.locator(`li[data-seq="${seq}"]`);
   const chat = page.locator('main > [data-chat-flow]');
@@ -269,8 +271,12 @@ async function fixture(run, { width = 1280, height = 900, rows = fixtures(), mou
   } finally { clearTimeout(deadline); await context.close(); }
 }
 
-const casePattern = process.env.EDITOR_CASE || (process.argv.includes('--history-deletion') ? '^History deletion' : '');
+// One flag per group of cases that is kept green; every other case belongs to the older, wider suite.
+const groups = [['--history-deletion', '^History deletion'], ['--live-visuals', '^Live visuals']];
+const casePattern = process.env.EDITOR_CASE || groups.filter(([flag]) => process.argv.includes(flag)).map(([, pattern]) => pattern).join('|');
+const registered = new Map();
 const check = async (name, run, options) => {
+  registered.set(name, { run, options });
   if (casePattern && !new RegExp(casePattern).test(name)) return;
   try { await fixture(run, options); checks++; console.log(`[ok] ${name}`); }
   catch (error) { failures.push(name); console.error(`[FAIL] ${name}: ${error.stack || error.message}`); }
@@ -680,6 +686,202 @@ try {
     assert.equal(state.commits.at(-1).seq, 21);
     assert.equal(await retry.isVisible(), false);
   });
+
+  // Live visuals: defects that only appeared in a real DSH page, where the user bubble is a padded,
+  // right-aligned block, attachments render beside it, and a person drives the pencil with a mouse.
+  // The shared fixture leaves the bubble a bare full-width block, so these cases add the live
+  // geometry first and then use the real toolbar: hover the block, press the pencil. Each assertion
+  // names the broken shape it guards, so a regression reads as a defect and not as a number.
+  const liveGeometry = '.Sixlwa_userRow{display:flex;justify-content:flex-end;align-items:flex-end}.Sixlwa_userStack{align-items:flex-end}'
+    + '.Sixlwa_bubble{box-sizing:border-box;width:fit-content;max-width:100%;padding:10px 16px;font:15px/22px system-ui}';
+  const overlaps = (a, b) => a.x < b.x + b.width - 1 && a.x + a.width > b.x + 1 && a.y < b.y + b.height - 1 && a.y + a.height > b.y + 1;
+  const textRects = (region) => region.evaluate((node) => {
+    const rects = [];
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (!text.nodeValue.trim()) continue;
+      const range = document.createRange(); range.selectNodeContents(text);
+      for (const r of range.getClientRects()) rects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+    }
+    return rects;
+  });
+  const longAnswer = Array.from({ length: 120 }, (_, i) => 'word' + i).join(' ');
+  const useLongAnswer = async (chat, state) => {
+    const block = state.sessions.A[1].targets[1];
+    Object.assign(block, { text: longAnswer, originalText: longAnswer, chars: longAnswer.length });
+    state.sessions.A[1].text = longAnswer; state.sessions.A[1].chars = longAnswer.length;
+    // Live answers use a 24px line for 15px text, so the glyph box starts below the top of its line.
+    await chat.locator('._markdown_kcgor_5').evaluate((n, text) => { n.innerHTML = '<p style="margin:0;font:15px/24px system-ui"></p>'; n.firstChild.textContent = text; }, longAnswer);
+  };
+
+  await check('Live visuals: a user bubble edits in place, shows no second editor and cancels without residue', async ({ page, chat, refresh, settle }) => {
+    await page.addStyleTag({ content: liveGeometry }); await refresh(); await settle();
+    const bubble = chat.locator('.Sixlwa_bubble');
+    const resting = await bubble.evaluate((n) => n.getAttribute('style') || '');
+    await bubble.hover(); await chat.locator('[data-ctxkit-for="8:0"] button').first().click(); await settle();
+    assert.equal(await bubble.getAttribute('contenteditable'), 'plaintext-only', 'the native bubble itself is the editor');
+    assert.equal(await page.locator('textarea:visible').count(), 0, 'no second textarea editor may hang beside the original bubble');
+    const editor = chat.locator('[data-ctxkit-inline]');
+    const ends = await editor.locator('button:visible').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().right));
+    assert.ok(ends.length >= 2, 'the compact cancel and save controls are shown');
+    const frame = await bubble.boundingBox();
+    assert.ok(Math.abs(frame.x + frame.width - Math.max(...ends)) <= 8,
+      `the action row ends at the bubble edge, not at the left under it (${frame.x + frame.width} against ${Math.max(...ends)})`);
+    await editor.locator('.cancel:visible').click(); await settle();
+    assert.equal(await bubble.getAttribute('contenteditable'), null);
+    assert.equal(await bubble.evaluate((n) => n.getAttribute('style') || ''), resting, 'cancel restores the bubble inline style, min-width included');
+    assert.equal(await bubble.evaluate((n) => n.querySelector('[data-ctxkit-for="8:0"]') !== null), true, 'the toolbar returns into its bubble');
+  });
+
+  await check('Live visuals: a message with an attachment still edits in place beside its image', async ({ page, chat, state, refresh, settle }) => {
+    await page.addStyleTag({ content: liveGeometry });
+    state.sessions.A[0].targets = [target(0, 'image', '', { label: 'Image', editable: false, reason: 'a image block has no editable text', chars: 0 }),
+      target(1, 'text', 'QUESTION', { label: 'Message' })];
+    await refresh(); await settle();
+    const bubble = chat.locator('.Sixlwa_bubble');
+    await bubble.hover(); await chat.locator('[data-ctxkit-for="8:1"] button').first().click(); await settle();
+    assert.equal(await bubble.getAttribute('contenteditable'), 'plaintext-only', 'attachments render beside the bubble, so the text is still edited in place');
+    assert.equal(await page.locator('textarea:visible').count(), 0, 'a message with an image must not fall back to a second editor under the untouched bubble');
+    // Case sensitive on purpose: the hidden target picker legitimately lists the image as "unavailable:".
+    assert.equal(await chat.getByText(/Unavailable:/).count(), 0, 'an attachment is not a refusal worth a red note under the bubble');
+    assert.equal(await chat.locator('[data-message-attachments] img').isVisible(), true, 'the attachment stays visible while its text is edited');
+    await chat.locator('[data-ctxkit-inline] .cancel:visible').click(); await settle();
+    assert.equal(await bubble.getAttribute('contenteditable'), null);
+  });
+
+  await check('Live visuals: an answer holding an image or a button is not rewritten in place, a code banner is', async ({ chat, refresh, settle }) => {
+    const markdown = chat.locator('._markdown_kcgor_5');
+    const open = async () => { await markdown.hover(); await chat.locator('[data-ctxkit-for="15:2"] button').first().click(); await settle(); };
+    for (const [name, html, probe] of [['image', `<p>ANSWER</p>${image}`, 'img'], ['button', '<p>ANSWER</p><button id="inline-action">Run</button>', '#inline-action']]) {
+      await markdown.evaluate((n, html) => { n.innerHTML = html; }, html);
+      await refresh(); await settle(); await open();
+      assert.equal(await markdown.getAttribute('contenteditable'), null, `an inline ${name} must not be rewritten in place`);
+      assert.equal(await markdown.locator(probe).count(), 1, `the inline ${name} stays where it was`);
+      assert.equal(await chat.locator('[data-ctxkit-inline] textarea:visible').count(), 1, `the ${name} answer is offered a separate editor instead`);
+      await chat.locator('[data-ctxkit-inline] .cancel:visible').click(); await settle();
+    }
+    await markdown.evaluate((n) => {
+      n.innerHTML = '<p>ANSWER</p><div class="md-code-block"><div data-code-block-banner><button class="_copyButton_rsn9u_62"><svg aria-hidden="true"></svg>Copy</button></div>'
+        + '<div data-code-block-content><pre><code>code example</code></pre></div></div>';
+    });
+    await refresh(); await settle(); await open();
+    assert.equal(await markdown.getAttribute('contenteditable'), 'plaintext-only', 'a verified code banner is decoration, so the answer is edited in place');
+  });
+
+  await check('Live visuals: the hover toolbar never covers the text of its block', async ({ page, chat, state, refresh, settle }) => {
+    await page.addStyleTag({ content: liveGeometry }); await useLongAnswer(chat, state); await refresh(); await settle();
+    for (const [key, region] of [['8:0', '.Sixlwa_bubble'], ['15:2', '._markdown_kcgor_5']]) {
+      const block = chat.locator(region); const pin = chat.locator(`[data-ctxkit-for="${key}"]`);
+      await block.hover(); await settle();
+      assert.equal(await pin.evaluate((n) => getComputedStyle(n).opacity), '1', `${key}: the hovered toolbar is shown`);
+      const bar = await pin.boundingBox();
+      for (const rect of await textRects(block)) assert.equal(overlaps(bar, rect), false, `${key}: the toolbar covers the end of the first line`);
+      assert.ok(bar.y + bar.height <= (await block.boundingBox()).y + 12, `${key}: the toolbar straddles the top edge of its block instead of sitting inside it`);
+    }
+  });
+
+  await check('Live visuals: on touch the toolbar sits in the flow after the text instead of over it', async ({ page, chat, state, refresh, settle }) => {
+    await page.addStyleTag({ content: liveGeometry }); await useLongAnswer(chat, state); await refresh(); await settle();
+    for (const [key, region] of [['8:0', '.Sixlwa_bubble'], ['15:2', '._markdown_kcgor_5']]) {
+      const block = chat.locator(region); const pin = chat.locator(`[data-ctxkit-for="${key}"]`);
+      assert.equal(await pin.evaluate((n) => getComputedStyle(n).position), 'relative', `${key}: a touch toolbar is part of the flow, not an overlay`);
+      assert.equal(await pin.evaluate((n) => getComputedStyle(n).opacity), '1', `${key}: there is no hover on touch, so the toolbar is always shown`);
+      const bar = await pin.boundingBox();
+      for (const rect of await textRects(block)) assert.equal(overlaps(bar, rect), false, `${key}: the always-visible toolbar covers text`);
+    }
+  }, { width: 390, hasTouch: true });
+
+  await check('Live visuals: row-local delete controls add no resting height to the message', async ({ page, chat, refresh, settle }) => {
+    await chat.locator('[data-chat-flow-kind="turn-tail"]').evaluate((n) => n.remove());
+    await refresh(); await settle();
+    assert.ok(await chat.locator('[data-chat-flow-kind="assistant-step"] [data-ctxkit-delete]:not([data-native-strip])').count() >= 1,
+      'without a native action strip the controls fall back to the message body');
+    const body = chat.locator('.hWmORq_body');
+    const resting = await body.evaluate((n) => n.getBoundingClientRect().height);
+    await page.addStyleTag({ content: '[data-ctxkit-delete]{display:none!important}' });
+    const bare = await body.evaluate((n) => n.getBoundingClientRect().height);
+    assert.ok(Math.abs(resting - bare) <= 1, `invisible delete controls left a blank gap under the message (${resting} against ${bare})`);
+  });
+
+  await check('Live visuals: an editor closed with the mouse leaves no open toolbar or ring, keyboard focus still shows both', async ({ page, chat, refresh, settle }) => {
+    await page.addStyleTag({ content: liveGeometry }); await refresh(); await settle();
+    const bubble = chat.locator('.Sixlwa_bubble'); const pin = chat.locator('[data-ctxkit-for="8:0"]');
+    const probe = () => pin.evaluate((n) => ({ opacity: getComputedStyle(n).opacity, ring: getComputedStyle(n.closest('.Sixlwa_bubble')).outlineStyle, focused: n.matches(':focus-within'),
+      hover: n.hasAttribute('data-hover'), pointerFocus: n.hasAttribute('data-ctxkit-pointer-focus'), editing: n.hasAttribute('data-editing') }));
+    await bubble.hover(); await pin.locator('button').first().click(); await settle();
+    await chat.locator('[data-ctxkit-inline] .cancel:visible').click(); await settle();
+    await page.mouse.move(2, 2); await settle();
+    const closed = await probe();
+    assert.equal(closed.focused, true, 'closing the editor returns focus to the pencil');
+    assert.equal(closed.opacity, '0', 'a mouse-driven close must not keep the toolbar open until the next click elsewhere ' + JSON.stringify(closed));
+    assert.equal(closed.ring, 'none', 'a mouse-driven close must not leave a focus ring around the bubble ' + JSON.stringify(closed));
+    await page.locator('#outside-focus').focus(); await page.keyboard.press('Tab'); await settle();
+    const keyboard = await probe();
+    assert.equal(keyboard.focused, true, 'Tab reaches the toolbar ' + JSON.stringify(keyboard));
+    assert.equal(keyboard.opacity, '1', 'keyboard focus shows the toolbar ' + JSON.stringify(keyboard));
+    assert.equal(keyboard.ring, 'solid', 'keyboard focus rings the block it will edit ' + JSON.stringify(keyboard));
+  });
+
+  await check('Live visuals: deleting a block offers Cancel, not the discard wording', async ({ page, panel, row, state, settle }) => {
+    await panel.locator('.launch').click();
+    const elements = row(15).locator('details').filter({ has: page.locator('summary', { hasText: 'Individual elements' }) });
+    await elements.locator('summary').click();
+    await elements.locator('.acts').filter({ hasText: 'Answer [block 2]' }).getByRole('button', { name: 'Delete element', exact: true }).click();
+    await panel.locator('dialog.confirm').waitFor({ state: 'visible' });
+    assert.equal(await panel.locator('.confirm h3').innerText(), 'Delete answer?');
+    assert.equal(await panel.locator('.confirm .keep').innerText(), 'Cancel', 'a deletion is cancelled, not "kept editing"');
+    await confirmEdit(page, false); await settle();
+    assert.equal(state.commits.length, 0);
+  });
+
+  // Falsification: a guard that cannot fail guards nothing. Each row serves the panel with one known
+  // defect put back and expects the matching case above to reject with an assertion. A timeout or a
+  // crash does not count, because that would mean the case only broke, not that it saw the defect.
+  const shipped = createPanelScript('/ctxkit.edit');
+  const brokenShapes = [
+    ['the second textarea editor is visible again', ['a user bubble edits in place', 'a message with an attachment still edits in place'],
+      (script) => script.replace('.meta,.row>.acts,textarea{display:none}', '.meta,.row>.acts{display:none}')],
+    ['the bubble keeps a leaked min-width', ['a user bubble edits in place'],
+      (script) => script.replace("'width', 'min-width', 'max-width', 'resize'", "'width', 'max-width', 'resize'")],
+    ['the action row is shrink-wrapped to the left', ['a user bubble edits in place'],
+      (script) => script.replace(':host{display:block;flex:1 1 auto;width:100%;max-width:100%;min-width:0}', ':host{display:block;max-width:100%;min-width:0}')],
+    ['a message with an attachment falls back to a second editor', ['a message with an attachment still edits in place'],
+      (script) => script.replace('bubbleTargets.length === 1 ? containers[0] : null', 'targets.length === 1 ? containers[0] : null')],
+    ['the red unavailable note returns under the bubble', ['a message with an attachment still edits in place'],
+      (script) => script.replace("const refused = unavailable.filter((target) => !['image', 'file'].includes(target.kind));", 'const refused = unavailable;')
+        .replaceAll("row.querySelector(':scope > .why')?.remove();", '')],
+    ['an inline image or button no longer blocks in-place editing', ['an answer holding an image or a button'],
+      (script) => script.replace("?.closest('.md-code-block')) return false;", "?.closest('.md-code-block') !== null) return false;")],
+    ['the toolbar is not lifted above its block', ['the hover toolbar never covers the text of its block'],
+      (script) => script.replace("pin.style.setProperty('--ctxkit-lift', (28 - Math.min(10, Math.max(2, padding))) + 'px');", "pin.style.setProperty('--ctxkit-lift', '0px');")],
+    ['the touch toolbar overlays the text again', ['on touch the toolbar sits in the flow after the text'],
+      (script) => script.replace(':host([data-ctxkit-pencil]:not([data-editing]))', ':host([data-ctxkit-never]:not([data-editing]))')],
+    ['row-local delete controls reserve resting height', ['row-local delete controls add no resting height'],
+      (script) => script.replace('margin: calc(4px - var(--ctxkit-gap, 0px)) 0 -32px !important;', 'margin: 0 !important;')],
+    ['an editor closed with the mouse keeps its hover mark', ['an editor closed with the mouse'],
+      (script) => script.replace("pin.removeAttribute('data-editing'); pin.removeAttribute('data-hover'); }", "pin.removeAttribute('data-editing'); }")
+        .replace(/(still over it\.)\s*pin\.removeAttribute\('data-hover'\);/, '$1')],
+    ['a pointer-focused pencil keeps the toolbar and ring open', ['an editor closed with the mouse'],
+      (script) => script.replaceAll(":focus-within:not([' + POINTER_FOCUS_ATTR + '])", ':focus-within')],
+    ['the block deletion dialog offers the discard wording', ['deleting a block offers Cancel'],
+      (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')]
+  ];
+  for (const [label, fragments, mutate] of brokenShapes) {
+    const mutated = mutate(shipped);
+    assert.notEqual(mutated, shipped, `the "${label}" mutation no longer matches the panel source`);
+    for (const fragment of fragments) {
+      const positive = [...registered].find(([key]) => key.startsWith('Live visuals:') && key.includes(fragment))?.[1];
+      assert.ok(positive, `no live visuals case matches "${fragment}"`);
+      await check(`Live visuals falsification: ${label} fails "${fragment}"`, async (context) => {
+        let seen;
+        try { await positive.run(context); } catch (error) { seen = error; }
+        assert.ok(seen instanceof assert.AssertionError,
+          `the case must see the defect "${label}" as an assertion, not ${seen ? 'as ' + (seen.stack || seen) : 'pass'}`);
+        // EDITOR_SHOW_FALSIFIED=1 prints what each guard saw, to confirm it fails for the intended reason.
+        if (process.env.EDITOR_SHOW_FALSIFIED) console.log(`    sees: ${String(seen.message).split('\n')[0]}`);
+      }, { ...positive.options, panelScript: mutated });
+    }
+  }
 
   await check('Lifecycle: replacing and disposing the inline panel leaves no stale page hooks', async ({ page, panel, chat, settle, state }) => {
     await settle();
