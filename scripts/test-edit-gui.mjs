@@ -1088,6 +1088,9 @@ ok('each deletion kind is offered only for its own message role', () => {
   const { canDeleteTurn, canDeleteMessage } = panelConsts(injectEditor(PAGE), ['canDeleteTurn', 'canDeleteMessage']);
   assert.equal(canDeleteTurn({ type: 'user/message', directUser: true }), true);
   assert.equal(canDeleteMessage({ type: 'assistant/message' }), true);
+  // A user envelope that does not open a human turn is deleted on its own, as one message.
+  assert.equal(canDeleteMessage({ type: 'user/message', directUser: false }), true);
+  assert.equal(canDeleteMessage({ type: 'user/message' }), true);
   for (const entry of [
     { type: 'user/message', directUser: false },
     { type: 'user/message' },
@@ -1096,8 +1099,8 @@ ok('each deletion kind is offered only for its own message role', () => {
     undefined
   ]) assert.equal(canDeleteTurn(entry), false, JSON.stringify(entry));
   for (const entry of [
-    { type: 'user/message', directUser: true },
     { type: 'tool/result' },
+    { type: 'tool/result', directUser: true },
     undefined
   ]) assert.equal(canDeleteMessage(entry), false, JSON.stringify(entry));
 });
@@ -1184,6 +1187,7 @@ ok('the decorator hides only the exact assistant row for a delete-message tombst
   };
   const { STATE, HIDDEN_TURN_ATTR, decorateTranscript } = panelConsts(injectEditor(PAGE), [
     'STATE', 'FLOW_SELECTOR', 'HIDDEN_TURN_ATTR', 'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf',
+    'labelOf', 'optionValue', 'fallbackTarget', 'targetsOf', 'createTranscriptIndex',
     'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'projections', 'pinnedRows',
     'rowOwners', 'hiddenRows', 'setDeletedVisibility', 'decorateTranscript'
   ], [
@@ -1372,7 +1376,7 @@ ok('a direct human row keeps distinct delete-turn and truncate-after actions wit
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1418,7 +1422,7 @@ ok('an unmatched visible user row does not expose unusable destructive controls'
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
+    'STATE', 'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitUnavailableActionDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1458,7 +1462,7 @@ ok('an assistant row puts one exact delete-message action in its matching native
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { placeDeleteAction } = panelConsts(injectEditor(PAGE), [
-    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deletionActions', 'icon', 'placeDeleteAction'
+    'deleteHosts', 'canDeleteTurn', 'canDeleteMessage', 'deleteLabel', 'deletionActions', 'icon', 'placeDeleteAction'
   ], [
     'const document = globalThis.__ctxkitDeleteDocument;',
     'const DELETE_ACTION_ATTR = "data-ctxkit-delete";',
@@ -1535,13 +1539,14 @@ ok('grouped assistant seats choose one canonical destructive-action owner', () =
   const { deleteOwnership } = panelConsts(injectEditor(PAGE), ['deleteOwnership'], [
     'const STATE = { transcript: [] };',
     'const targetOf = (node) => node.key;',
-    'const entryFor = (_transcript, key) => globalThis.__ctxkitOwnerEntries.get(key);',
     'const deletionActions = (entry) => entry ? [{ key: "message:" + String(entry.seq) }] : [];',
     'const userActionStrip = () => null;',
     'const assistantActionStrip = (node) => node.native ? {} : null;'
   ].join('\n'));
   globalThis.__ctxkitOwnerEntries = entries;
-  const selected = deleteOwnership([first, answer, lateReasoning, other], () => undefined);
+  // Decoration builds one transcript index per pass and hands it to the owner election.
+  const index = { entryOf: (key) => globalThis.__ctxkitOwnerEntries.get(key) };
+  const selected = deleteOwnership([first, answer, lateReasoning, other], () => undefined, index);
   assert.equal(selected.deleteOwner.get('message:41'), answer,
     'a grouped reasoning seat displaced the answer seat that owns the native tail');
   assert.equal(selected.deleteOwner.get('message:42'), other,
@@ -2868,7 +2873,7 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, decorateTranscript, pinCss } = panelConsts(script, [
-    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
+    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
@@ -2993,7 +2998,7 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, decorateTranscript } = panelConsts(script, [
-    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
+    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
