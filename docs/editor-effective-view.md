@@ -583,3 +583,39 @@ history brings it back.
 
 Developer envelopes such as the "Tools updated" rows are not in the editable listing at all
 (the Host does not publish them), so they have no entry to edit or delete from here.
+## Controls On Every Row
+
+Only a user bubble, a steering row and an assistant step had a pencil in Chat. The other rows
+could be changed only from the Edit history drawer, which is how most of a long session ended
+up out of reach: an injected context row (runtime context, skill catalog, model-change note)
+had no controls at all, and a tool row had only its two delete buttons.
+
+Rows without a text surface of their own now carry a small toolbar over their top right
+corner, shown while the row is hovered or focused and always visible on touch. It reuses the
+`data-ctxkit-tool-action` host the tool rows already had (`mountRowActions`). On touch the
+44px toolbar would be clipped to a sliver by a collapsed 24px context row, so there it sits in
+the flow under the row, at the right, like the in-bubble toolbar.
+
+- **Context row.** Edit message opens the drawer on that envelope; Delete this user message
+  asks first, names the message and hides only that row (the turn around it stays).
+- **Tool row.** Edit tool call opens the assistant message that made the call, on the call
+  block. Edit tool result opens the result envelope. The two deletes are unchanged.
+- **Pairing.** The listing links a result to its call by turn and step only, never by call
+  id. A result is therefore paired when its assistant message holds exactly one call and
+  exactly one result sits at that step with exactly one editable text block. With parallel
+  calls the order would be a guess, so no result edit is offered; the call itself stays
+  editable. An edit aimed at the wrong result is worse than none.
+- **Opens in the drawer.** These rows have no text to edit in place, so Edit opens the same
+  editor the drawer uses (`openInPanel`), refuses while a reply is being generated and asks
+  before it drops a dirty draft.
+
+Developer envelopes (the "Tools updated" rows) are still not in the editable listing, so they
+get no controls. That limit is the Host's, not the panel's.
+
+Guards: the unit case `a tool row pairs with its result only when the pairing is
+unambiguous` in `scripts/test-edit-gui.mjs`, and the browser case `Live visuals: context and
+tool rows carry edit and delete controls in the chat`, which checks the controls, their
+reveal on hover, that each Edit opens the exact envelope, the confirmation and the exact
+deleted envelope, and that two results at one step offer no result edit. Four falsification
+cases put each rule back to a broken shape (no context controls, pairing by guess, result
+edit opening the call, context edit opening another row) and require the guard to reject it.

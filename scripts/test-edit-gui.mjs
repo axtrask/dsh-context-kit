@@ -1204,6 +1204,37 @@ ok('context rows match their envelope and rows without an entry leave with their
   }
 });
 
+ok('a tool row pairs with its result only when the pairing is unambiguous', () => {
+  const { createTranscriptIndex, soleToolResult } = panelConsts(injectEditor(PAGE), [
+    'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'MESSAGE_ENVELOPES', 'createTranscriptIndex', 'soleToolResult'
+  ]);
+  const call = (id) => ({ kind: 'tool-call', toolCallId: id, at: 1, editable: true });
+  const owner = (calls, extra = {}) => ({ type: 'assistant/message', id: 'a1', seq: 10, turn: 3, step: 2,
+    targets: [{ kind: 'text', at: 0, editable: true }, ...calls], ...extra });
+  const result = (seq, targets, extra = {}) => ({ type: 'tool/result', id: 'r' + seq, seq, turn: 3, step: 2, targets, ...extra });
+  const text = [{ kind: 'text', at: 0, editable: true }];
+  const lookupOf = (...entries) => createTranscriptIndex(entries);
+
+  const single = owner([call('c1')]);
+  const only = result(11, text);
+  const paired = soleToolResult(single, lookupOf(single, only));
+  assert.equal(paired?.entry.seq, 11, 'the only result at the call step was not paired');
+  assert.equal(paired?.at, 0, 'the paired block position was not taken from the result text target');
+
+  const parallel = owner([call('c1'), call('c2')]);
+  assert.equal(soleToolResult(parallel, lookupOf(parallel, result(11, text), result(12, text))), undefined,
+    'parallel calls must not be paired by guess');
+  assert.equal(soleToolResult(single, lookupOf(single, result(11, text), result(12, text))), undefined,
+    'two results at one step are ambiguous even for a single call');
+  assert.equal(soleToolResult(single, lookupOf(single)), undefined, 'a call without a result must pair with nothing');
+  assert.equal(soleToolResult(single, lookupOf(single, result(11, [{ kind: 'text', at: 0, editable: false }]))), undefined,
+    'a result with no editable text must not offer an edit');
+  assert.equal(soleToolResult(single, lookupOf(single, result(11, [{ kind: 'image', at: 0, editable: false }, ...text.map((t) => ({ ...t, at: 1 }))])))?.at, 1,
+    'an image before the text must not move the paired position');
+  assert.equal(soleToolResult(single, lookupOf(single, result(11, text, { turn: 4 }))), undefined,
+    'a result from another turn must not pair');
+});
+
 ok('the decorator hides only the exact assistant row for a delete-message tombstone', () => {
   const exact = fakeElement('article');
   exact.setAttribute('data-chat-flow-kind', 'assistant-step');

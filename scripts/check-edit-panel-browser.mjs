@@ -880,6 +880,89 @@ try {
     assert.equal((await visibleFlowRows(chat)).length, 6, 'restoring the turn did not bring every row back');
   });
 
+  // Rows that carry no text of their own in Chat: an injected context row and a tool row. Both used to
+  // have no edit button and, for context, no delete either, so most of a long session could only be
+  // changed from the drawer.
+  const toolRow = (callId, turn) => `<div data-chat-flow-key="18:tool-call${callId}" data-chat-flow-kind="tool-call" data-chat-turn="${turn}"><div data-slot="conversation.chat.node">Tool invocation</div></div>`;
+  const toolResult = (seq, id) => entry(seq, [target(0, 'text', 'TOOL OUTPUT ' + id, { label: 'Tool result' })],
+    { type: 'tool/result', id, originId: id, turn: 15, step: 1, branch: 'durable' });
+  const callTarget = target(4, 'tool-call', '{"command":"echo"}', { label: 'Tool call', toolCallId: 'call-4' });
+
+  await check('Live visuals: context and tool rows carry edit and delete controls in the chat', async ({ page, panel, chat, row, state, refresh, settle }) => {
+    const [user, answer] = state.sessions.A;
+    answer.targets.push(callTarget);
+    state.sessions.A = [user, contextEntry(9, 'ctx1'), answer, toolResult(18, 'tool1')];
+    state.mutate = () => ({ ok: true });
+    await chat.evaluate((flow, html) => {
+      flow.querySelector('[data-chat-flow-kind="assistant-step"]').insertAdjacentHTML('beforebegin', html.context);
+      flow.querySelector('[data-chat-flow-kind="turn-tail"]').insertAdjacentHTML('beforebegin', html.tool);
+    }, { context: contextRow('ctx1', 15), tool: toolRow('call-4', 15) });
+    await refresh(); await settle();
+    const context = chat.locator('[data-chat-flow-kind="context"]'); const tool = chat.locator('[data-chat-flow-kind="tool-call"]');
+    const names = (locator) => locator.locator('[data-ctxkit-tool-action] button').evaluateAll((buttons) => buttons.map((button) => button.title));
+    assert.deepEqual(await names(context), ['Edit message', 'Delete this user message'], 'an injected context row must offer edit and delete');
+    assert.deepEqual(await names(tool), ['Edit tool call', 'Edit tool result', 'Delete tool call and result', 'Delete everything after this tool interaction'],
+      'a tool row must offer edit for its call and its result next to its deletes');
+    const opacity = (locator) => locator.locator('[data-ctxkit-tool-action]').evaluate((host) => getComputedStyle(host).opacity);
+    await page.mouse.move(2, 2);
+    assert.equal(await opacity(context), '0', 'the row toolbar must stay out of sight until the row is hovered');
+    await context.hover(); await page.waitForTimeout(300);
+    assert.equal(await opacity(context), '1', 'hovering the row must reveal its toolbar');
+    const inside = await context.evaluate((node) => { const a = node.getBoundingClientRect(), b = node.querySelector('[data-ctxkit-tool-action]').getBoundingClientRect();
+      return b.top >= a.top - 1 && b.right <= a.right + 1 && b.left >= a.left; });
+    assert.equal(inside, true, 'the row toolbar must sit inside its row, not float away from it');
+
+    // Edit opens the exact envelope in the drawer, never a neighbour at the same turn and step.
+    await context.hover(); await context.getByRole('button', { name: 'Edit message', exact: true }).click(); await settle();
+    assert.equal(await row(9).locator('textarea').isVisible(), true, 'Edit message opened a different row');
+    await panel.locator('header .x').click(); await settle();
+    await tool.hover(); await tool.getByRole('button', { name: 'Edit tool call', exact: true }).click(); await settle();
+    assert.equal(await row(15).locator('textarea').isVisible(), true, 'Edit tool call must open the assistant message that made the call');
+    await panel.locator('header .x').click(); await settle();
+    await tool.hover(); await tool.getByRole('button', { name: 'Edit tool result', exact: true }).click(); await settle();
+    assert.equal(await row(18).locator('textarea').isVisible(), true, 'Edit tool result must open the result, not the assistant at the same step');
+    await panel.locator('header .x').click(); await settle();
+
+    // Delete asks first, names the message and leaves it alone on Cancel.
+    await context.hover(); await context.getByRole('button', { name: 'Delete this user message', exact: true }).click();
+    await panel.locator('dialog.confirm').waitFor({ state: 'visible' });
+    assert.equal(await panel.locator('.confirm h3').innerText(), 'Delete this user message?');
+    await confirmEdit(page, false); await settle();
+    assert.equal(state.commits.length, 0, 'cancelling the confirmation must not delete anything');
+    await context.hover(); await context.getByRole('button', { name: 'Delete this user message', exact: true }).click();
+    await confirmEdit(page); await settle();
+    assert.ok(state.requests.some((r) => r.method === 'contextKit.edit.deleteMessage' && r.payload.seq === 9 && r.payload.id === 'ctx1'),
+      'the confirmed deletion must name the exact context envelope');
+
+    // Two results at one step cannot be told apart, so no result edit is offered at all.
+    state.sessions.A = [user, contextEntry(9, 'ctx1'), answer, toolResult(18, 'tool1'), toolResult(19, 'tool2')];
+    await refresh(); await settle();
+    assert.equal((await names(tool)).includes('Edit tool result'), false, 'a result must never be paired by guess');
+    assert.equal((await names(tool)).includes('Edit tool call'), true, 'the call itself stays editable without a result');
+  });
+
+  await check('Live visuals: on touch the context and tool row toolbars stay whole, visible and inside their rows', async ({ chat, state, refresh, settle }) => {
+    const [user, answer] = state.sessions.A;
+    answer.targets.push(callTarget);
+    state.sessions.A = [user, contextEntry(9, 'ctx1'), answer, toolResult(18, 'tool1')];
+    await chat.evaluate((flow, html) => {
+      flow.querySelector('[data-chat-flow-kind="assistant-step"]').insertAdjacentHTML('beforebegin', html.context);
+      flow.querySelector('[data-chat-flow-kind="turn-tail"]').insertAdjacentHTML('beforebegin', html.tool);
+    }, { context: contextRow('ctx1', 15), tool: toolRow('call-4', 15) });
+    await refresh(); await settle();
+    for (const kind of ['context', 'tool-call']) {
+      const probe = await chat.locator(`[data-chat-flow-kind="${kind}"]`).evaluate((node) => {
+        const host = node.querySelector('[data-ctxkit-tool-action]'); const row = node.getBoundingClientRect(); const bar = host.getBoundingClientRect();
+        return { position: getComputedStyle(host).position, opacity: getComputedStyle(host).opacity, height: Math.round(bar.height),
+          inside: bar.top >= row.top - 1 && bar.bottom <= row.bottom + 1 && bar.left >= row.left - 1 && bar.right <= row.right + 1 };
+      });
+      assert.equal(probe.position, 'relative', `${kind}: a touch toolbar sits in the flow of its row: ${JSON.stringify(probe)}`);
+      assert.equal(probe.opacity, '1', `${kind}: there is no hover on touch, so the row toolbar is always shown`);
+      assert.ok(probe.height >= 44, `${kind}: a touch toolbar keeps its 44px height instead of being clipped by a 24px row: ${JSON.stringify(probe)}`);
+      assert.equal(probe.inside, true, `${kind}: the touch toolbar must stay inside its row: ${JSON.stringify(probe)}`);
+    }
+  }, { width: 390, hasTouch: true });
+
   // Falsification: a guard that cannot fail guards nothing. Each row serves the panel with one known
   // defect put back and expects the matching case above to reject with an assertion. A timeout or a
   // crash does not count, because that would mean the case only broke, not that it saw the defect.
@@ -913,6 +996,16 @@ try {
       (script) => script.replace("['user', 'steering', 'context'].includes(node.getAttribute('data-chat-flow-kind'))", "['user', 'steering'].includes(node.getAttribute('data-chat-flow-kind'))")],
     ['a row without an entry survives its deleted turn', ['a deleted turn takes its context rows'],
       (script) => script.replace('return !isShell(node) && !running(node);', 'return false;')],
+    ['a context row gets no controls', ['context and tool rows carry edit and delete controls'],
+      (script) => script.replace("if (kind === 'context') {", "if (kind === 'context-never') {")],
+    ['a tool result is paired by guess', ['context and tool rows carry edit and delete controls'],
+      (script) => script.replace('if (results.length !== 1) return undefined;', 'if (results.length < 1) return undefined;')],
+    ['the result edit opens the call instead', ['context and tool rows carry edit and delete controls'],
+      (script) => script.replace('openInPanel(control.result.entry.seq, control.result.at)', 'openInPanel(control.owner.seq, control.result.at)')],
+    ['the context edit opens a different row', ['context and tool rows carry edit and delete controls'],
+      (script) => script.replace('openInPanel(contextControl.entry.seq, part.at)', 'openInPanel(0, part.at)')],
+    ['the touch row toolbar floats over a collapsed row and is clipped', ['on touch the context and tool row toolbars'],
+      (script) => script.replace("+ '@media (hover: none), (pointer: coarse) { :host { position: relative; inset: auto; margin-left: auto; background: transparent; box-shadow: none; } }';", ';')],
     ['the block deletion dialog offers the discard wording', ['deleting a block offers Cancel'],
       (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')]
   ];
