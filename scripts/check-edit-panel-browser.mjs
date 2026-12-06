@@ -963,6 +963,81 @@ try {
     }
   }, { width: 390, hasTouch: true });
 
+  // Restore: no "as it was" next to "as it is", and no restore without seeing what comes back.
+  const editAnswer = (state) => {
+    Object.assign(state.sessions.A[1].targets[1], { text: 'EFFECTIVE', chars: 9, edited: true, changed: true, editStatus: 'applied' });
+    Object.assign(state.sessions.A[1], { text: 'EFFECTIVE', chars: 9, edited: true, changed: true, editStatus: 'applied' });
+  };
+  // The restore dialog lives in the panel root. It must show the original and apply nothing until the accept button.
+  // A restore that skips the dialog must read as an assertion, not as a timeout.
+  const dialogAfter = async (page, state, commits, label) => {
+    const dialog = page.locator('#dsh-context-kit-editor .confirm');
+    const asked = await dialog.waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
+    assert.equal(asked, true, `${label}: the restore did not ask for confirmation (${state.commits.length - commits} commit(s) sent)`);
+    return dialog;
+  };
+  const restoreDialog = async (page, state, trigger, original, label) => {
+    const commits = state.commits.length;
+    await trigger();
+    const dialog = await dialogAfter(page, state, commits, label);
+    assert.equal(await dialog.locator('.original').innerText(), original, `${label}: the dialog does not show the original it brings back`);
+    assert.equal(await dialog.locator('.original').isVisible(), true, `${label}: the original is hidden in the dialog`);
+    assert.equal(await dialog.locator('.accept').innerText(), 'Restore original');
+    assert.equal(state.commits.length, commits, `${label}: the restore was sent before it was confirmed`);
+    await dialog.locator('.keep').click();
+    assert.equal(await dialog.isVisible(), false, `${label}: cancel leaves the dialog open`);
+    assert.equal(state.commits.length, commits, `${label}: cancelling the dialog still restored the original`);
+    await trigger();
+    await dialogAfter(page, state, commits, label);
+    await dialog.locator('.accept').click();
+    return commits;
+  };
+
+  await check('Live visuals: an edit the Chat layout cannot paint shows only Restore, never the edited text beside the original', async ({ page, chat, state, refresh, settle }) => {
+    const markdown = chat.locator('._markdown_kcgor_5');
+    await markdown.evaluate((n) => { n.innerHTML = '<p>ANSWER</p><button id="inline-action">Run</button>'; });
+    editAnswer(state);
+    await refresh(); await settle();
+    const projection = chat.locator('[data-ctxkit-projection="2"]');
+    assert.equal(await projection.count(), 1, 'an edited answer in an unknown layout keeps a marker');
+    const shown = await projection.evaluate((host) => [...host.shadowRoot.children].filter((node) => node.tagName !== 'STYLE').map((node) => node.textContent.trim()));
+    assert.deepEqual(shown, ['Restore original answer'], 'the fallback must show a Restore button and nothing of the original or the edited text: ' + JSON.stringify(shown));
+    assert.equal(await markdown.locator('p').innerText(), 'ANSWER', 'the host display of the original stays untouched');
+    const commits = await restoreDialog(page, state, () => projection.getByRole('button', { name: 'Restore original answer', exact: true }).click(), 'ANSWER', 'chat fallback');
+    await settle();
+    assert.equal(state.commits.length, commits + 1, 'the confirmed restore is sent once');
+    assert.equal(state.commits.at(-1).restore, true);
+    assert.equal(state.commits.at(-1).block, 2);
+    assert.equal(state.commits.at(-1).expected, 'EFFECTIVE');
+  });
+
+  await check('Live visuals: restoring from the toolbar or the editor shows the original and waits for confirmation', async ({ page, chat, state, refresh, settle }) => {
+    const markdown = chat.locator('._markdown_kcgor_5');
+    editAnswer(state);
+    await refresh(); await settle();
+    assert.equal(await markdown.innerText(), 'EFFECTIVE', 'an edit the layout can paint replaces the original text in place');
+    assert.deepEqual(await chat.locator('[data-ctxkit-projection]').evaluateAll((hosts) => hosts.flatMap((host) => [...host.shadowRoot.children]
+      .filter((node) => node.tagName !== 'STYLE').map((node) => node.textContent.trim()))), [], 'an edit painted in place needs no second copy beside it');
+    const pin = chat.locator('[data-ctxkit-for="15:2"]');
+    const commits = await restoreDialog(page, state, async () => { await markdown.hover(); await pin.locator('button[title="Restore original answer"]').click(); }, 'ANSWER', 'toolbar');
+    await settle();
+    assert.equal(state.commits.length, commits + 1, 'the confirmed toolbar restore is sent once');
+    assert.equal(state.commits.at(-1).restore, true);
+    assert.equal(state.commits.at(-1).expected, 'EFFECTIVE');
+    // The editor Restore button asks through the same dialog, with the original in it.
+    editAnswer(state);
+    await refresh(); await settle();
+    await markdown.hover(); await pin.locator('button').first().click(); await settle();
+    const inline = chat.locator('[data-ctxkit-inline]');
+    const before = state.commits.length;
+    await inline.locator('.restore').click();
+    const dialog = await dialogAfter(page, state, before, 'editor');
+    assert.equal(await dialog.locator('.original').innerText(), 'ANSWER', 'the editor restore dialog does not show the original');
+    await dialog.locator('.keep').click();
+    assert.equal(state.commits.length, before, 'the editor restore was sent without confirmation');
+    await inline.locator('.cancel:visible').click(); await settle();
+  });
+
   // Falsification: a guard that cannot fail guards nothing. Each row serves the panel with one known
   // defect put back and expects the matching case above to reject with an assertion. A timeout or a
   // crash does not count, because that would mean the case only broke, not that it saw the defect.
@@ -1006,6 +1081,15 @@ try {
       (script) => script.replace('openInPanel(contextControl.entry.seq, part.at)', 'openInPanel(0, part.at)')],
     ['the touch row toolbar floats over a collapsed row and is clipped', ['on touch the context and tool row toolbars'],
       (script) => script.replace("+ '@media (hover: none), (pointer: coarse) { :host { position: relative; inset: auto; margin-left: auto; background: transparent; box-shadow: none; } }';", ';')],
+    ['the Chat fallback paints the edited text beside the original', ['an edit the Chat layout cannot paint shows only Restore'],
+      (script) => script.replace('if (item.text !== null && !inPlace && !item.fallback) {', 'if (item.text !== null && !inPlace) {')],
+    ['the Chat fallback loses its Restore button', ['an edit the Chat layout cannot paint shows only Restore'],
+      (script) => script.replace('      if (restorable) {', '      if (restorable && false) {')],
+    ['a restore is applied at the first click', ['an edit the Chat layout cannot paint shows only Restore', 'restoring from the toolbar or the editor shows the original'],
+      (script) => script.replace("askRestore(target, () => void mutateHistory('contextKit.edit.commit', payload, control, 'Original ' + labelOf(target) + ' restored.'));",
+        "void mutateHistory('contextKit.edit.commit', payload, control, 'Original ' + labelOf(target) + ' restored.');")],
+    ['the restore dialog does not show the original', ['an edit the Chat layout cannot paint shows only Restore', 'restoring from the toolbar or the editor shows the original'],
+      (script) => script.replace("'Restore original', accept, 'Cancel', target.originalText);", "'Restore original', accept, 'Cancel');")],
     ['the block deletion dialog offers the discard wording', ['deleting a block offers Cancel'],
       (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')]
   ];
@@ -2428,7 +2512,11 @@ try {
     state.listError = false; await refresh(); await settle();
     await chat.locator('._markdown_kcgor_5').evaluate(n => n.className = 'fixture_markdown_unknown'); await settle();
     assert.equal(await chat.locator('.fixture_markdown_unknown').isVisible(), true);
-    assert.match(await chat.locator('[data-ctxkit-projection] .badge').innerText(), /layout.*original|original.*layout/i);
+    // A layout the Chat cannot paint keeps the original block and offers only Restore: no second copy
+    // of the edited text and no note about the layout.
+    assert.equal(await chat.locator('[data-ctxkit-projection] .effective-text').count(), 0);
+    assert.equal(await chat.locator('[data-ctxkit-projection] .badge').count(), 0);
+    assert.match(await chat.locator('[data-ctxkit-projection] button').innerText(), /^Restore original answer$/i);
     Object.assign(state.sessions.A[1].targets[1], { changed: false, editStatus: 'refused' });
     await refresh(); await settle();
     assert.match(await chat.locator('[data-ctxkit-projection] .badge').innerText(), /refused/i);
@@ -2454,7 +2542,9 @@ try {
     await assistant.locator('._markdown_kcgor_5').evaluate(n => { const img = document.querySelector('img').cloneNode(); n.append(img); });
     await settle();
     assert.equal(await assistant.locator('._markdown_kcgor_5').isVisible(), true, 'media in Markdown must remain visible');
-    assert.match(await assistant.locator('[data-ctxkit-projection="2"] .badge').innerText(), /original display kept/);
+    assert.equal(await assistant.locator('[data-ctxkit-projection="2"] .badge').count(), 0);
+    assert.equal(await assistant.locator('[data-ctxkit-projection="2"] .effective-text').count(), 0);
+    assert.match(await assistant.locator('[data-ctxkit-projection="2"] button').innerText(), /^Restore original answer$/i);
     await assistant.evaluate(n => n.setAttribute('data-chat-flow-key', '14:assistant-step999:1')); await settle();
     assert.equal(await assistant.locator('[data-ctxkit-projection]').count(), 0);
     const recycled = chat.locator('[data-chat-flow-key="14:assistant-step999:1"]');

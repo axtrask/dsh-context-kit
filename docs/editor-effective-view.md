@@ -57,10 +57,11 @@ unrecognized embedded controls still require the history panel.
 Multiple user text blocks share one combined Chat projection while remaining
 separate editing targets.
 
-The projection uses plain text and has its own **Copy effective** action. Native
-Chat Copy still uses the original component data. Unknown or mixed layouts keep
-the original visible and receive a labelled effective preview rather than an
-unsafe replacement. Signed thinking and unsupported targets remain protected.
+The projection uses plain text. Native Chat Copy still uses the original
+component data. Unknown or mixed layouts keep the host display untouched rather
+than risk an unsafe replacement, and show only a **Restore original** button, never
+the effective text beside the original (see "One Original, Not Two Copies").
+Signed thinking and unsupported targets remain protected.
 
 Pencils have visible Edit message, Edit answer or Edit thinking labels below
 their own content. User editing joins the native timestamp/Copy action row when
@@ -141,9 +142,9 @@ Answer kept the card editor; the unified follow-up below replaces those too.
   submit/cancel. Save locks the native surface as well as the actions.
 - A confirmed save refreshes effective data before releasing this surface.
   Expanded Thinking also displays effective text in the same native body after
-  saving, with compact edited/copy controls, not a separate text projection.
+  saving, not a separate text projection.
   This is a reversible display change, not a session-log rewrite. Native Copy
-  continues to use component data; Copy effective uses the effective target.
+  continues to use component data.
 - Cleanup removes listeners, observers and temporary editing attributes. It
   restores owned text but never overwrites a renderer update. Removal, collapse,
   streaming or replacement moves the last typed draft into the history panel.
@@ -583,6 +584,7 @@ history brings it back.
 
 Developer envelopes such as the "Tools updated" rows are not in the editable listing at all
 (the Host does not publish them), so they have no entry to edit or delete from here.
+
 ## Controls On Every Row
 
 Only a user bubble, a steering row and an assistant step had a pencil in Chat. The other rows
@@ -619,3 +621,34 @@ reveal on hover, that each Edit opens the exact envelope, the confirmation and t
 deleted envelope, and that two results at one step offer no result edit. Four falsification
 cases put each rule back to a broken shape (no context controls, pairing by guess, result
 edit opening the call, context edit opening another row) and require the guard to reject it.
+
+## One Original, Not Two Copies
+
+When an answer or a thought was edited but its Chat block has a layout the panel cannot repaint
+safely (an embedded image or button, an unknown wrapper), the host display stays as it is. The
+panel used to add the effective text under it with the note "Unknown layout: original display
+kept; effective text below", a "Copy effective" button and, for thinking, an extra collapsed
+"Effective thinking (display fallback)" block. The reader saw the old and the new text as two
+answers and had to guess which one the model gets.
+
+Now that fallback shows exactly one control: **Restore original answer** (or message, or
+thinking). It appears only when the target was edited and its original is known, and never for a
+refused or uneditable target. A target whose original is not known keeps a one-word status
+(Edited). A refused or partly refused edit still shows its status, because that is information
+the Chat does not carry. A block the panel can repaint is unchanged: the edited text replaces the
+original in place and the toolbar offers Restore.
+
+Restore never applies at the first click. Every restore, whether it comes from the toolbar, the
+Chat fallback button or the **Restore original** button of the editor, goes through one dialog
+(`askRestore`) that names the target, shows the original text it would bring back in a
+scrollable box, and applies nothing until **Restore original** is confirmed; **Cancel** leaves
+everything alone. The toolbar restore also refuses while a reply is generated and does nothing
+for a target whose original is empty or identical to the current text (`canRestoreOriginal`).
+
+Guards: the unit case `restoring an original shows it in the dialog and sends the exact payload
+only after confirmation` in `scripts/test-edit-gui.mjs` and the browser cases `Live visuals: an
+edit the Chat layout cannot paint shows only Restore, never the edited text beside the original`
+and `Live visuals: restoring from the toolbar or the editor shows the original and waits for
+confirmation`. Four falsification cases (edited text painted beside the original, no Restore
+button, restore applied at the first click, dialog without the original) require the guards to
+reject each broken shape with an assertion.

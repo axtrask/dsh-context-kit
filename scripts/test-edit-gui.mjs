@@ -1768,6 +1768,57 @@ ok('assistant deletion waits for confirmation and sends the exact message payloa
   delete globalThis.__ctxkitDeleteMessage;
 });
 
+ok('restoring an original shows it in the dialog and sends the exact payload only after confirmation', async () => {
+  globalThis.__ctxkitRestore = { running: false, confirmation: null, calls: [], loads: 0, notices: [] };
+  const { STATE, canRestoreOriginal, requestOriginalRestore } = panelConsts(injectEditor(PAGE), [
+    'STATE', 'labelOf', 'canRestoreOriginal', 'askRestore', 'mutateHistory', 'requestOriginalRestore'
+  ], [
+    'const syncSession = () => {}; const ownsEntry = () => true;',
+    'const generationRunning = () => globalThis.__ctxkitRestore.running;',
+    'const say = (message, kind) => globalThis.__ctxkitRestore.notices.push([message, kind]);',
+    'const leaveDraft = () => true;',
+    'const askConfirmation = (title, message, action, accept, cancel, original) => { globalThis.__ctxkitRestore.confirmation = { title, message, action, accept, cancel, original }; };',
+    'const call = async (method, payload) => { globalThis.__ctxkitRestore.calls.push([method, payload]); return { ok: true }; };',
+    'const isCurrent = () => true;',
+    'const moveFocusBeforeHiding = () => {};',
+    'const load = async () => { globalThis.__ctxkitRestore.loads += 1; return true; };',
+    'const STOP_GENERATION = "stop";'
+  ].join('\n'));
+  STATE.sessionId = 'session-a';
+  STATE.epoch = 1;
+  const entry = { type: 'assistant/message', id: 'wire-a', seq: 18, turn: 3, step: 2 };
+  const target = { at: 1, kind: 'text', label: 'Answer', text: 'edited answer', originalText: 'the original answer', changed: true };
+
+  requestOriginalRestore(entry, target, { disabled: false });
+  const asked = globalThis.__ctxkitRestore.confirmation;
+  assert.ok(asked, 'a restore was applied without asking');
+  assert.equal(asked.original, 'the original answer', 'the dialog does not show the original it brings back');
+  assert.equal(asked.action, 'Restore original');
+  assert.equal(asked.cancel, 'Cancel');
+  assert.deepEqual(globalThis.__ctxkitRestore.calls, [], 'the restore was sent before the confirmation');
+  asked.accept();
+  // The confirmed action starts the request without returning it, so let it settle.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(globalThis.__ctxkitRestore.calls, [['contextKit.edit.commit', {
+    sessionId: 'session-a', seq: 18, id: 'wire-a', block: 1, expected: 'edited answer', restore: true
+  }]]);
+  assert.equal(globalThis.__ctxkitRestore.loads, 1);
+
+  // Nothing to bring back: no dialog, no request.
+  globalThis.__ctxkitRestore.confirmation = null;
+  for (const unrestorable of [{ ...target, originalText: undefined }, { ...target, originalText: '   ' }, { ...target, originalText: 'edited answer' }]) {
+    assert.equal(canRestoreOriginal(unrestorable), false);
+    requestOriginalRestore(entry, unrestorable, { disabled: false });
+  }
+  assert.equal(globalThis.__ctxkitRestore.confirmation, null, 'a target without a distinct original opened the dialog');
+
+  globalThis.__ctxkitRestore.running = true;
+  requestOriginalRestore(entry, target, { disabled: false });
+  assert.equal(globalThis.__ctxkitRestore.confirmation, null, 'a running generation opened the restore dialog');
+  assert.equal(globalThis.__ctxkitRestore.notices.at(-1)[0], 'stop');
+  delete globalThis.__ctxkitRestore;
+});
+
 ok('a context message without a turn or step is deleted by its origin id, not reported as gone', async () => {
   globalThis.__ctxkitDeleteUser = { confirmation: null, calls: [], notices: [] };
   const { STATE, requestMessageDeletion } = panelConsts(injectEditor(PAGE), [
@@ -2820,8 +2871,10 @@ ok('signed thinking stays quiet and redacted thinking has no transcript control'
     'the panel picker does not render refused targets as disabled choices');
   assert.ok(SCRIPT.includes("unavailableNote.className = 'why err'"),
     'the panel does not visibly explain why a target is unavailable');
-  assert.ok(SCRIPT.includes("item.target.editable !== false && item.target.editStatus !== 'refused'"),
-    'an uneditable projection can still expose Copy');
+  assert.match(SCRIPT, /item\.target\.editable !== false\s+&& item\.target\.editStatus !== 'refused' && canRestoreOriginal\(item\.target\)/u,
+    'an uneditable or refused projection can still expose Restore');
+  assert.ok(!SCRIPT.includes('Copy effective') && !SCRIPT.includes('display fallback') && !SCRIPT.includes('original display kept'),
+    'the Chat fallback still paints the effective text next to the original');
   assert.ok(SCRIPT.includes("item.target.editable === false || ['refused', 'mixed'].includes(item.target.editStatus)"),
     'an unavailable projection is not styled as refused');
   assert.ok(!SCRIPT.includes('data-ctxkit-unavailable') && !SCRIPT.includes("status.textContent = 'Unavailable: '"),
