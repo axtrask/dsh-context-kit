@@ -1255,7 +1255,7 @@ ok('the decorator hides only the exact assistant row for a delete-message tombst
   };
   const { STATE, HIDDEN_TURN_ATTR, decorateTranscript } = panelConsts(injectEditor(PAGE), [
     'STATE', 'FLOW_SELECTOR', 'HIDDEN_TURN_ATTR', 'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf',
-    'labelOf', 'optionValue', 'fallbackTarget', 'targetsOf', 'createTranscriptIndex',
+    'labelOf', 'optionValue', 'fallbackTarget', 'targetsOf', 'seatKind', 'createTranscriptIndex',
     'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'projections', 'pinnedRows',
     'rowOwners', 'hiddenRows', 'setDeletedVisibility', 'isGroup', 'isShell', 'retainedTurnsOf', 'orphanedByDeletion', 'decorateTranscript'
   ], [
@@ -2921,7 +2921,7 @@ ok('unsigned Thinking is discovered through only the verified public wrapper', (
     };
     return node;
   };
-  const { textLayout } = panelConsts(injectEditor(PAGE), ['targetsOf', 'hasToken', 'textLayout']);
+  const { textLayout } = panelConsts(injectEditor(PAGE), ['targetsOf', 'seatKind', 'hasToken', 'textLayout']);
   const entry = panelEntry(replyEntry([blockReasoning('THOUGHTS'), blockText('ANSWER')]));
 
   for (const expanded of [false, true]) {
@@ -2967,6 +2967,57 @@ ok('unsigned Thinking is discovered through only the verified public wrapper', (
   assert.deepEqual(textLayout(row, entry).thinks, [], 'an arbitrary descendant search crossed an unverified wrapper');
 });
 
+ok('an edited signed thinking keeps its Think seat, and the answer keeps its answer seat', () => {
+  const make = (classes = [], attributes = {}) => {
+    const attrs = new Map(Object.entries(attributes));
+    const node = {
+      children: [], classList: classes,
+      getAttribute: (name) => attrs.has(name) ? attrs.get(name) : null,
+      hasAttribute: (name) => attrs.has(name),
+      matches(selector) {
+        if (selector === '[data-variant="think"]') return attrs.get('data-variant') === 'think';
+        if (selector === '[data-tool], [data-variant]') return attrs.has('data-tool') || attrs.has('data-variant');
+        return false;
+      },
+      append(...children) { node.children.push(...children); }
+    };
+    return node;
+  };
+  const { textLayout } = panelConsts(injectEditor(PAGE), ['targetsOf', 'seatKind', 'hasToken', 'textLayout']);
+  // The wire block of an edited signed thinking is text; the raw log, which the Chat draws, still
+  // says reasoning. That is the only difference the list reports.
+  const entry = panelEntry(replyEntry([blockReasoning('THOUGHTS'), blockText('ANSWER')]));
+  entry.targets[0] = { ...entry.targets[0], kind: 'text', nativeKind: 'reasoning', changed: true };
+  const build = (parts) => {
+    const row = make();
+    const slot = make([], { 'data-slot': 'conversation.chat.node' });
+    const root = make(['_root_hash_1']);
+    const body = make(['_body_hash_1']);
+    for (const part of parts) body.append(part);
+    root.append(body);
+    slot.append(root);
+    row.append(slot);
+    return row;
+  };
+  const wrapper = make();
+  const think = make([], { 'data-variant': 'think', 'data-state': 'ok', 'data-expanded': '' });
+  wrapper.append(think);
+  const markdown = make(['_markdown_hash_1']);
+
+  // The split reasoning row draws only the Think: the edited block is a thought, not an answer.
+  const reasoningRow = textLayout(build([wrapper]), entry);
+  assert.deepEqual(reasoningRow.thinks, [think]);
+  assert.deepEqual(reasoningRow.thoughts.map((target) => target.at), [0],
+    'the edited thinking left the Think seat of its row');
+  assert.deepEqual(reasoningRow.texts.map((target) => target.at), [1]);
+
+  // The split answer row draws only the answer, so one container meets exactly one text seat.
+  const answerRow = textLayout(build([markdown]), entry);
+  assert.equal(answerRow.containers.length, answerRow.texts.length,
+    'the edited thinking counted as an answer text and unbalanced the answer row');
+  assert.deepEqual(answerRow.texts.map((target) => target.at), [1]);
+});
+
 ok('edited Thinking projects through one stable wrapper without changing disclosure state', () => {
   globalThis.__ctxkitProjectionDocument = {
     createElement: (tag) => linkedElement(tag),
@@ -2975,7 +3026,7 @@ ok('edited Thinking projects through one stable wrapper without changing disclos
     })
   };
   const { STATE, projections, projectRow } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'targetsOf', 'labelOf', 'badgeText', 'hasToken', 'embeddedContent', 'restoreDisplay',
+    'STATE', 'targetsOf', 'seatKind', 'labelOf', 'badgeText', 'hasToken', 'embeddedContent', 'restoreDisplay',
     'ownedControl', 'projectionCurrent', 'restoreProjection', 'textLayout', 'projections', 'projectRow'
   ], 'const document = globalThis.__ctxkitProjectionDocument;');
   STATE.sessionId = 'test-session';
@@ -3049,7 +3100,7 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, decorateTranscript, pinCss } = panelConsts(script, [
-    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
+    'STATE', 'targetsOf', 'seatKind', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
@@ -3174,7 +3225,7 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
     createElementNS: (_namespace, tag) => fakeElement(tag)
   };
   const { STATE, decorateTranscript } = panelConsts(script, [
-    'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
+    'STATE', 'targetsOf', 'seatKind', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
     'hovered', 'hoverOnce', 'addPencil', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
@@ -3337,6 +3388,28 @@ ok('a commit on signed thinking downgrades it to replayable text without obsolet
     'the replay state did not follow the provider-neutral downgrade');
   assert.equal(reply.source?.replayState?.blocks?.[0]?.thinkingSignature, undefined,
     'the replay state kept the signature of the old thinking');
+});
+
+// An edited signed thinking is replayed as text, but the Chat still draws the raw log: a Think.
+// The list has to say which seat the block keeps, or its pencil lands on the answer row.
+ok('an edited signed thinking still reports the Think seat it is drawn in', async () => {
+  const panel = await mountedPanel([blockReasoning('SIGNED THINKING'), blockText('ANSWER')], { id: 'edit-gui-signed-seat', source: signedSource });
+  const read = async () => (await panel.answer(EDIT_METHODS.list, { sessionId: panel.sessionId })).body.result.value
+    .transcript.find((entry) => entry.id === panel.reply.id);
+  const before = await read();
+  assert.deepEqual(before.targets.map((target) => [target.kind, target.nativeKind, target.label]),
+    [['reasoning', 'reasoning', 'Thinking'], ['text', 'text', 'Answer']]);
+  const value = (await commitOn(panel, { block: 0, text: 'thinking I changed' })).body.result.value;
+  assert.equal(value.ok, true, JSON.stringify(value));
+  const after = await read();
+  const [thinking, answer] = after.targets;
+  assert.equal(thinking.kind, 'text', 'the wire block should now be text');
+  assert.equal(thinking.nativeKind, 'reasoning', 'the raw seat of the edited thinking was lost');
+  assert.equal(thinking.label, 'Thinking', 'the edited thinking is labelled like an answer');
+  assert.equal(thinking.originalText, 'SIGNED THINKING', 'the original thinking cannot be shown for a restore');
+  assert.equal(thinking.changed, true);
+  assert.equal(answer.nativeKind, 'text');
+  assert.equal(answer.label, 'Answer');
 });
 
 ok('a block index the message does not have, or one that is not an index, is refused', async () => {

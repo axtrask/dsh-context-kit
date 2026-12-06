@@ -652,3 +652,39 @@ and `Live visuals: restoring from the toolbar or the editor shows the original a
 confirmation`. Four falsification cases (edited text painted beside the original, no Restore
 button, restore applied at the first click, dialog without the original) require the guards to
 reject each broken shape with an assertion.
+
+## An Edited Thinking Keeps Its Think
+
+Editing a signed thinking replays it on the wire as a text block (`applyEdit` drops the stale
+signature and the block can no longer be a reasoning block), but the Chat draws the raw log and
+still shows a Think. The panel used to sort blocks by their wire kind, so such a thinking counted
+as an answer: the expanded Think had no toolbar at all, and the toolbar of the thinking landed on
+the answer row with a zero-size anchor. The reader's question was "where are Delete and Edit on
+this Think?".
+
+The server now reports the **raw seat** of every block next to its wire kind: `nativeKind` is the
+type the block has in the raw log, and a converted thinking keeps the label **Thinking**. The
+original text stays known too, so the Restore dialog can show it. The panel decides where a
+control goes from `seatKind(target)` (`nativeKind` when present, else `kind`): text layout, pin
+placement, in-place projection, the rows that need a pin and the inline editor all ask for the
+seat, never for the wire kind. What a block may do (edit, refuse) still follows the wire kind.
+
+Guards: the unit cases `an edited signed thinking keeps its Think seat, and the answer keeps its
+answer seat` and `an edited signed thinking still reports the Think seat it is drawn in`, and the
+browser case `Live visuals: an edited signed thinking keeps its toolbar in the Think row, not in
+the answer row`, which uses the real split rows (a reasoning row and a response row of one step).
+One falsification case (the seat read from the wire kind) requires the browser guard to reject it
+with an assertion.
+
+### The Toolbar Of The First Think Was Cut Off
+
+Even with the right seat, the toolbar of the first Think of a folded group was almost invisible in
+the live Chat. The toolbar floats above the top edge of its block, and that Think sits flush with
+the top of the group body, a box that clips its overflow, so the box cut the toolbar down to a few
+pixels. The panel now measures the room above the block when the reader points at it (or focuses
+the toolbar), walks up through the clipping ancestors and lowers the lift to what fits, so the bar
+sits inside the box at the top of the Think. A block with room above it floats its toolbar over its
+top edge as before.
+
+Guard: the browser case `Live visuals: the toolbar of a Think flush with a clipping group body is
+cut off by nothing`, with one falsification case (the measured room ignored).

@@ -1038,6 +1038,74 @@ try {
     await inline.locator('.cancel:visible').click(); await settle();
   });
 
+  // One assistant step as the live Chat draws it when the thinking is split from the answer: a row
+  // of its own for the expanded Think and a row for the answer, sharing one node key. `box` is the
+  // inline style of an optional wrapper around the Think, such as the overflow box of a folded group.
+  const insertSplitStep = (chat, turn, thinking, answer, box = '') => {
+    const node = `14:assistant-step${turn}:1`;
+    const row = (part, key, inner) => `<div data-chat-flow-key='${key}' data-chat-node-key="${node}" data-chat-flow-kind="assistant-step" data-chat-group-part="${part}" data-chat-turn="${turn}"><div data-slot="conversation.chat.node" style="display:contents"><div class="hWmORq_root"><div class="hWmORq_body">${inner}</div></div></div></div>`;
+    const think = `<div data-variant="think" data-state="ok" data-expanded><div role="button" tabindex="0" data-fold aria-expanded="true">Think</div><div class="lcKema_thinkBody">${thinking}</div></div>`;
+    const html = row('reasoning', JSON.stringify([node, 'reasoning']), box ? `<div class="O_Ebla_body" style="${box}">${think}</div>` : think)
+      + row('response', node, `<div class="_markdown_kcgor_5"><p>${answer}</p></div>`);
+    return chat.evaluate((flow, markup) => flow.querySelector('[data-slot="conversation.chat.flow"]').insertAdjacentHTML('beforeend', markup), html);
+  };
+
+  await check('Live visuals: an edited signed thinking keeps its toolbar in the Think row, not in the answer row', async ({ page, chat, state, refresh, settle }) => {
+    // The wire replays an edited signed thinking as a text block, while the Chat still draws the raw
+    // log: a Think in its own reasoning row and the answer in a response row. The first toolbar
+    // belongs to the Think, the second to the answer, whatever kind the wire reports.
+    const edited = 'EDITED THINKING\nsecond line';
+    state.sessions.A.push(entry(19, [
+      target(0, 'text', edited, { nativeKind: 'reasoning', label: 'Thinking', originalText: 'ORIGINAL THINKING', signed: true, edited: true, changed: true, editStatus: 'applied' }),
+      target(1, 'text', 'ANSWER 19')
+    ]));
+    await insertSplitStep(chat, 19, 'ORIGINAL THINKING\nsecond line', 'ANSWER 19');
+    await refresh(); await settle();
+    const seen = await chat.evaluate((flow) => Object.fromEntries([...flow.querySelectorAll('[data-chat-turn="19"]')].map((row) => [row.getAttribute('data-chat-group-part'),
+      [...row.querySelectorAll('[data-ctxkit-for]')].map((pin) => pin.getAttribute('data-ctxkit-for'))])));
+    assert.deepEqual(seen, { reasoning: ['19:0'], response: ['19:1'] },
+      'the edited thinking must keep its toolbar in the row that draws the Think, and the answer its own: ' + JSON.stringify(seen));
+    const think = chat.locator('[data-chat-group-part="reasoning"] [data-variant="think"]');
+    const pin = chat.locator('[data-ctxkit-for="19:0"]');
+    await think.locator('.lcKema_thinkBody').hover(); await settle();
+    assert.equal(await pin.evaluate((n) => getComputedStyle(n).opacity), '1', 'the hovered Think shows its toolbar');
+    const titles = await pin.evaluate((n) => [...n.shadowRoot.querySelectorAll('button')].map((button) => button.title));
+    assert.ok(titles.some((title) => title.startsWith('Edit thinking')), 'the Think toolbar edits a thinking, not an answer: ' + JSON.stringify(titles));
+    assert.ok(titles.includes('Delete thinking'), 'the Think toolbar deletes the thinking: ' + JSON.stringify(titles));
+    const frame = await think.boundingBox(); const bar = await pin.boundingBox();
+    assert.ok(bar.width > 0 && bar.height > 0, 'the Think toolbar has a real size, it is not a zero rectangle');
+    assert.ok(bar.x >= frame.x - 1 && bar.x + bar.width <= frame.x + frame.width + 1 && bar.y >= frame.y - 30 && bar.y <= frame.y + frame.height,
+      'the Think toolbar sits on its Think, not at the answer row: ' + JSON.stringify({ bar, frame }));
+    for (const rect of await textRects(think.locator('.lcKema_thinkBody'))) assert.equal(overlaps(bar, rect), false, 'the Think toolbar covers the thinking text');
+    assert.equal(await think.locator('.lcKema_thinkBody').innerText(), edited, 'the Think shows the text the model receives, not the original beside it');
+    assert.equal(await chat.locator('[data-chat-group-part="response"] ._markdown_kcgor_5').innerText(), 'ANSWER 19', 'the answer is untouched by the thinking edit');
+  });
+
+  await check('Live visuals: the toolbar of a Think flush with a clipping group body is cut off by nothing', async ({ chat, state, refresh, settle }) => {
+    // The first Think of a folded group sits at the very top of the group body, which clips its
+    // overflow. A toolbar floated above the Think was cut down to a few pixels there, so the reader
+    // saw no Edit and no Delete on the Think at all.
+    state.sessions.A.push(entry(20, [target(0, 'reasoning', 'FIRST THOUGHT\nsecond line'), target(1, 'text', 'ANSWER 20')]));
+    await insertSplitStep(chat, 20, 'FIRST THOUGHT\nsecond line', 'ANSWER 20', 'overflow:auto');
+    await refresh(); await settle();
+    const think = chat.locator('[data-chat-turn="20"] [data-variant="think"]');
+    const box = chat.locator('[data-chat-turn="20"] .O_Ebla_body');
+    const pin = chat.locator('[data-ctxkit-for="20:0"]');
+    await think.locator('.lcKema_thinkBody').hover(); await settle();
+    assert.equal(await pin.evaluate((n) => getComputedStyle(n).opacity), '1', 'the hovered Think shows its toolbar');
+    const bar = await pin.boundingBox(); const clip = await box.boundingBox();
+    assert.ok(bar.y >= clip.y - 0.5 && bar.y + bar.height <= clip.y + clip.height + 0.5 && bar.x >= clip.x - 0.5 && bar.x + bar.width <= clip.x + clip.width + 0.5,
+      'the clipping group body cuts the Think toolbar: ' + JSON.stringify({ bar, clip }));
+    const label = await think.locator('[data-fold]').evaluate((n) => { const range = document.createRange(); range.selectNodeContents(n.firstChild);
+      const r = range.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; });
+    assert.equal(overlaps(bar, label), false, 'the Think toolbar covers the Think label');
+    // Moved out of the group, the same block floats its toolbar over its top edge again.
+    await box.evaluate((n) => { n.style.overflow = 'visible'; n.style.paddingTop = '40px'; });
+    await chat.locator('._markdown_kcgor_5').first().hover(); await think.locator('.lcKema_thinkBody').hover(); await settle();
+    const roomy = await pin.boundingBox(); const frame = await think.boundingBox();
+    assert.ok(roomy.y < frame.y, 'a block with room above it still floats its toolbar over its top edge: ' + JSON.stringify({ roomy, frame }));
+  });
+
   // Falsification: a guard that cannot fail guards nothing. Each row serves the panel with one known
   // defect put back and expects the matching case above to reject with an assertion. A timeout or a
   // crash does not count, because that would mean the case only broke, not that it saw the defect.
@@ -1057,7 +1125,9 @@ try {
     ['an inline image or button no longer blocks in-place editing', ['an answer holding an image or a button'],
       (script) => script.replace("?.closest('.md-code-block')) return false;", "?.closest('.md-code-block') !== null) return false;")],
     ['the toolbar is not lifted above its block', ['the hover toolbar never covers the text of its block'],
-      (script) => script.replace("pin.style.setProperty('--ctxkit-lift', (28 - Math.min(10, Math.max(2, padding))) + 'px');", "pin.style.setProperty('--ctxkit-lift', '0px');")],
+      (script) => script.replace('const baseLift = 28 - Math.min(10, Math.max(2, padding));', 'const baseLift = 0;')],
+    ['a clipping group body cuts the toolbar of the first Think', ['the toolbar of a Think flush with a clipping group body'],
+      (script) => script.replace("pin.style.setProperty('--ctxkit-lift', room + 'px');", "pin.style.setProperty('--ctxkit-lift', baseLift + 'px');")],
     ['the touch toolbar overlays the text again', ['on touch the toolbar sits in the flow after the text'],
       (script) => script.replace(':host([data-ctxkit-pencil]:not([data-editing]))', ':host([data-ctxkit-never]:not([data-editing]))')],
     ['row-local delete controls reserve resting height', ['row-local delete controls add no resting height'],
@@ -1091,7 +1161,9 @@ try {
     ['the restore dialog does not show the original', ['an edit the Chat layout cannot paint shows only Restore', 'restoring from the toolbar or the editor shows the original'],
       (script) => script.replace("'Restore original', accept, 'Cancel', target.originalText);", "'Restore original', accept, 'Cancel');")],
     ['the block deletion dialog offers the discard wording', ['deleting a block offers Cancel'],
-      (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')]
+      (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')],
+    ['an edited signed thinking is placed by its wire kind, so its toolbar lands in the answer row', ['an edited signed thinking keeps its toolbar in the Think row'],
+      (script) => script.replace("const seatKind = (target) => (typeof target.nativeKind === 'string' ? target.nativeKind : target.kind);", 'const seatKind = (target) => target.kind;')]
   ];
   for (const [label, fragments, mutate] of brokenShapes) {
     const mutated = mutate(shipped);
