@@ -563,3 +563,23 @@ visible kept the shell rows around it alive.
   row, context row, an unmatched row, answer, process shell and tail all go), then restores
   it. Two falsification cases put each rule back to its old shape and require the guard to
   reject it.
+## Context Message Deletion
+
+The Delete message action of a user message that is not a direct human turn (an injected
+runtime context, skill catalog, time note, model-change note or a plugin message) always
+answered "This message is no longer available; reopen the panel." and deleted nothing.
+`requestMessageDeletion` found the message again by turn and step, which is the identity of
+an assistant message; these user envelopes carry neither, so the lookup missed a message that
+was still listed. `currentMessage` now looks an assistant message up by turn and step and any
+other message by its verified origin id, and the confirmation names the message it is about
+(the old text always spoke of an assistant message and its tool results).
+
+The Host side already accepted `user/message` for `contextKit.edit.deleteMessage`; only the
+panel never reached it. The guard is the unit case `a context message without a turn or step
+is deleted by its origin id, not reported as gone` in `scripts/test-edit-gui.mjs`, which fails
+with the old position lookup. Verified live in a throw-away conversation: the action asks
+"Delete this user message?", the message leaves Chat and the list, and Restore in Deleted
+history brings it back.
+
+Developer envelopes such as the "Tools updated" rows are not in the editable listing at all
+(the Host does not publish them), so they have no entry to edit or delete from here.

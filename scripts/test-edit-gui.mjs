@@ -1700,7 +1700,7 @@ ok('truncate-after requires confirmation and sends the retained user boundary ex
 ok('assistant deletion waits for confirmation and sends the exact message payload', async () => {
   globalThis.__ctxkitDeleteMessage = { running: false, confirmation: null, calls: [], loads: 0, focuses: 0, notices: [], answer: { ok: true } };
   const { STATE, requestMessageDeletion } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteMessage', 'requestMessageDeletion'
+    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteMessage', 'currentMessage', 'requestMessageDeletion'
   ], [
     'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => globalThis.__ctxkitDeleteMessage.running;',
@@ -1735,6 +1735,44 @@ ok('assistant deletion waits for confirmation and sends the exact message payloa
   assert.equal(globalThis.__ctxkitDeleteMessage.focuses, 1, 'Host refusal moved focus from the visible assistant row');
   assert.match(globalThis.__ctxkitDeleteMessage.notices.at(-1)[0], /stale assistant/u);
   delete globalThis.__ctxkitDeleteMessage;
+});
+
+ok('a context message without a turn or step is deleted by its origin id, not reported as gone', async () => {
+  globalThis.__ctxkitDeleteUser = { confirmation: null, calls: [], notices: [] };
+  const { STATE, requestMessageDeletion } = panelConsts(injectEditor(PAGE), [
+    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteMessage', 'currentMessage', 'requestMessageDeletion'
+  ], [
+    'const syncSession = () => {}; const ownsEntry = () => true;',
+    'const generationRunning = () => false;',
+    'const say = (message, kind) => globalThis.__ctxkitDeleteUser.notices.push([message, kind]);',
+    'const leaveDraft = () => true;',
+    'const askConfirmation = (title, message, action, accept, cancel) => { globalThis.__ctxkitDeleteUser.confirmation = { title, message, action, accept, cancel }; };',
+    'const call = async (method, payload) => { globalThis.__ctxkitDeleteUser.calls.push([method, payload]); return { ok: true }; };',
+    'const isCurrent = () => true;',
+    'const moveFocusBeforeHiding = () => {};',
+    'const load = async () => true;',
+    'const STOP_GENERATION = "stop";'
+  ].join('\n'));
+  // The shape of a model-selection or runtime-context injection: a user envelope that carries
+  // neither a turn nor a step. Looked up by position it was never found.
+  const entry = { type: 'user/message', id: 'ctx-1', originId: 'ctx-1', seq: 29, directUser: false, text: '[model changed]' };
+  STATE.sessionId = 'session-a';
+  STATE.epoch = 1;
+  STATE.transcript = [entry];
+  requestMessageDeletion(entry, { isConnected: true, disabled: false });
+  assert.deepEqual(globalThis.__ctxkitDeleteUser.notices, [], 'a present context message was reported as gone');
+  assert.equal(globalThis.__ctxkitDeleteUser.confirmation.title, 'Delete this user message?');
+  assert.equal(globalThis.__ctxkitDeleteUser.confirmation.cancel, 'Cancel');
+  assert.doesNotMatch(globalThis.__ctxkitDeleteUser.confirmation.message, /assistant/u, 'the dialog described an assistant message');
+  await globalThis.__ctxkitDeleteUser.confirmation.accept();
+  assert.deepEqual(globalThis.__ctxkitDeleteUser.calls, [[EDIT_METHODS.deleteMessage, {
+    sessionId: 'session-a', seq: 29, id: 'ctx-1', expected: '[model changed]'
+  }]]);
+  STATE.transcript = [];
+  globalThis.__ctxkitDeleteUser.notices.length = 0;
+  requestMessageDeletion(entry);
+  assert.match(globalThis.__ctxkitDeleteUser.notices.at(-1)[0], /no longer available/u, 'a message that is really gone must still be refused');
+  delete globalThis.__ctxkitDeleteUser;
 });
 
 ok('a rewritten row requires exact verified provenance, never an id suffix guess', () => {
