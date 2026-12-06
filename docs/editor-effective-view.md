@@ -537,3 +537,29 @@ a page only after the user restarts DSH and reloads; a page reload alone serves 
 panel. The live checks used one existing test conversation: they sent a few short prompts
 (one with an image), saved edits to two of its messages and deleted and restored one
 answer. No setting, preset or other conversation was changed, and DSH was not restarted.
+
+## Deleted Turn Leftovers
+
+Deleting a turn removed its messages from Chat but left parts of it on screen: the
+"Completed in ..." line, the "Turn N" tail and a blank gap between them. The Host side was
+correct (the turn tombstone covered the user message, the injected context message and the
+answer); the panel hid only the rows it could match to an entry, and one row that stayed
+visible kept the shell rows around it alive.
+
+- **Context rows.** An injected context message (runtime context, skill catalog, model
+  change, tool registry) renders as a `context` row whose key carries the same verified
+  origin id as its entry (`input-message<id>` for a user envelope, `developer-message<id>`
+  for a developer one). The panel looked up ids only for user and steering rows, so a
+  deleted context message never hid its row. `targetOf` now reads the id of a `context`
+  row and `entryFor` matches user and developer envelopes.
+- **Rows with no entry.** History that was compacted away, or a tool row whose owner is
+  gone, has a row and no entry. Such a row has no proof of its own, but its turn does: once
+  a turn is deleted and no message or event of it survives anywhere in the listing, every
+  non-shell row still carrying that turn number is residue of the deletion
+  (`orphanedByDeletion`). Shell rows keep their own rule in `decorateTurnShells`, which
+  collapses them only after all content of the turn is proven gone.
+- **Guards.** `Live visuals: a deleted turn takes its context rows, process shell and tail
+  with it` deletes one context message alone (only its row goes), then the whole turn (user
+  row, context row, an unmatched row, answer, process shell and tail all go), then restores
+  it. Two falsification cases put each rule back to its old shape and require the guard to
+  reject it.

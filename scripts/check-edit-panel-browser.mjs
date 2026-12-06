@@ -834,6 +834,52 @@ try {
     assert.equal(state.commits.length, 0);
   });
 
+  // A turn as the live Chat renders it: the user row, an injected context row, the answer, the
+  // process shell and the tail all carry the turn number; the ghost row has no entry at all, like
+  // a row of history that was compacted away.
+  const contextRow = (key, turn) => `<div data-chat-flow-key="13:input-message${key}" data-chat-flow-kind="context" data-chat-turn="${turn}"><div data-slot="conversation.chat.node"><div>Context injection</div><div data-context-source>model-selection</div></div></div>`;
+  const turnShell = (turn) => `<div data-chat-flow-key="12:turn-process${turn}" data-chat-flow-kind="turn-process" data-chat-turn="${turn}"><div data-slot="conversation.chat.node">Completed in 3s</div></div>`;
+  const contextEntry = (seq, id, extra = {}) => entry(seq, [target(0, 'text', 'model changed', { label: 'Message' })],
+    { type: 'user/message', sourceKind: 'model-selection', id, originId: id, branch: 'durable', turn: undefined, step: undefined, ...extra });
+  const visibleFlowRows = (chat) => chat.locator('[data-chat-flow-key]').evaluateAll((nodes) => nodes
+    .filter((node) => node.getClientRects().length > 0).map((node) => node.getAttribute('data-chat-flow-key')));
+
+  await check('Live visuals: a deleted turn takes its context rows, process shell and tail with it', async ({ chat, state, refresh, settle }) => {
+    const keep = [...state.sessions.A];
+    state.sessions.A = [keep[0], contextEntry(9, 'ctx1'), keep[1]];
+    state.sessions.A[0].directUser = true; state.sessions.A[0].turn = undefined; state.sessions.A[0].step = undefined;
+    await chat.evaluate((flow, html) => {
+      flow.querySelector('[data-chat-flow-kind="assistant-step"]').insertAdjacentHTML('beforebegin', html.context);
+      flow.querySelector('[data-chat-flow-kind="turn-tail"]').insertAdjacentHTML('beforebegin', html.shell + html.ghost);
+      for (const row of flow.querySelectorAll('[data-chat-flow-key]')) row.setAttribute('data-chat-turn', '15');
+    }, { context: contextRow('ctx1', 15), shell: turnShell(15), ghost: contextRow('ghost', 15) });
+    await refresh(); await settle();
+    assert.equal((await visibleFlowRows(chat)).length, 6, 'every row of the turn is visible before the deletion');
+
+    // A context message deleted on its own hides its own row and nothing else: the turn lives on.
+    const [user, context, answer] = state.sessions.A;
+    state.hidden = [{ ...context, deletedMessage: true, operationId: 'del-ctx' }];
+    state.sessions.A = [user, answer];
+    state.operations = [{ id: 'del-ctx', kind: 'delete-message', removedIds: ['ctx1'] }];
+    await refresh(); await settle();
+    const alone = await visibleFlowRows(chat);
+    assert.equal(alone.includes('13:input-messagectx1'), false, 'a deleted context message left its row in the Chat');
+    assert.equal(alone.includes('14:assistant-step15:1'), true, 'deleting one context message must not touch the answer');
+    assert.equal(alone.includes('13:input-messageghost'), true, 'a row nobody deleted stays while its turn lives');
+
+    // Deleting the whole turn: the context row, the unmatched row and both shells go with it.
+    state.hidden = [user, context, answer].map((item) => ({ ...item, deletedTurn: true, operationId: 'del-turn' }));
+    state.sessions.A = [];
+    state.operations = [{ id: 'del-turn', kind: 'delete-turn', turn: 15, removedIds: ['u1', 'ctx1', 'a15'] }];
+    await refresh(); await settle();
+    assert.deepEqual(await visibleFlowRows(chat), [], 'a deleted turn left rows behind: ' + JSON.stringify(await visibleFlowRows(chat)));
+
+    // Restoring brings the whole turn back, the unmatched row included.
+    state.hidden = []; state.sessions.A = [user, context, answer]; state.operations = [];
+    await refresh(); await settle();
+    assert.equal((await visibleFlowRows(chat)).length, 6, 'restoring the turn did not bring every row back');
+  });
+
   // Falsification: a guard that cannot fail guards nothing. Each row serves the panel with one known
   // defect put back and expects the matching case above to reject with an assertion. A timeout or a
   // crash does not count, because that would mean the case only broke, not that it saw the defect.
@@ -863,6 +909,10 @@ try {
         .replace(/(still over it\.)\s*pin\.removeAttribute\('data-hover'\);/, '$1')],
     ['a pointer-focused pencil keeps the toolbar and ring open', ['an editor closed with the mouse'],
       (script) => script.replaceAll(":focus-within:not([' + POINTER_FOCUS_ATTR + '])", ':focus-within')],
+    ['a deleted context message keeps its Chat row', ['a deleted turn takes its context rows'],
+      (script) => script.replace("['user', 'steering', 'context'].includes(node.getAttribute('data-chat-flow-kind'))", "['user', 'steering'].includes(node.getAttribute('data-chat-flow-kind'))")],
+    ['a row without an entry survives its deleted turn', ['a deleted turn takes its context rows'],
+      (script) => script.replace('return !isShell(node) && !running(node);', 'return false;')],
     ['the block deletion dialog offers the discard wording', ['deleting a block offers Cancel'],
       (script) => script.replace(/(Block deleted\. Restore it from Deleted history\.'\);\s*\}), 'Cancel'\);/, '$1);')]
   ];

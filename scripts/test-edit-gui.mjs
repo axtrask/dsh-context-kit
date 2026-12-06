@@ -1114,7 +1114,7 @@ ok('each deletion kind is offered only for its own message role', () => {
 });
 
 ok('panel identities keep tool results separate from their assistant turn and step', () => {
-  const { editIdentity, entryByIdentity } = panelConsts(injectEditor(PAGE), ['entryFor', 'editIdentity', 'entryByIdentity']);
+  const { editIdentity, entryByIdentity } = panelConsts(injectEditor(PAGE), ['MESSAGE_ENVELOPES', 'entryFor', 'editIdentity', 'entryByIdentity']);
   const assistant = { type: 'assistant/message', seq: 15, id: 'assistant', turn: 8, step: 2 };
   const tool = { type: 'tool/result', seq: 18, originSeq: 18, id: 'tool', originId: 'tool', turn: 8, step: 2 };
   const replacement = { ...tool, seq: 118, id: 'replacement' };
@@ -1128,7 +1128,7 @@ ok('panel identities keep tool results separate from their assistant turn and st
 ok('grouped seats use their canonical reply key without guessing deletion of auxiliary rows', () => {
   const script = injectEditor(PAGE);
   const { stepOf, turnOf, deletedTurnsOf, deletedEntryFor } = panelConsts(script, [
-    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor'
+    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor'
   ]);
   const row = (attributes) => ({ getAttribute: (name) => attributes[name] ?? null });
   const grouped = row({
@@ -1175,6 +1175,35 @@ ok('grouped seats use their canonical reply key without guessing deletion of aux
   'a partial assistant deletion hid the whole grouped process');
 });
 
+ok('context rows match their envelope and rows without an entry leave with their deleted turn', () => {
+  const { turnOf, targetOf, entryFor, deletedEntryFor, deletedTurnsOf, orphanedByDeletion } = panelConsts(injectEditor(PAGE), [
+    'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor',
+    'isGroup', 'isShell', 'orphanedByDeletion'
+  ], ['const running = () => false;']);
+  const row = (attributes) => ({ getAttribute: (name) => attributes[name] ?? null, hasAttribute: (name) => attributes[name] !== undefined });
+  const context = row({ 'data-chat-flow-kind': 'context', 'data-chat-flow-key': '13:input-messagectx1', 'data-chat-turn': '2' });
+  const developer = row({ 'data-chat-flow-kind': 'context', 'data-chat-flow-key': '13:developer-messagedev1', 'data-chat-turn': '2' });
+  assert.equal(targetOf(context), 'ctx1', 'a context row did not expose its verified envelope id');
+  assert.equal(targetOf(developer), 'dev1', 'a developer-message row did not expose its verified envelope id');
+  const hidden = [{ type: 'user/message', originId: 'ctx1', id: 'ctx1' }, { type: 'developer/message', originId: 'dev1', id: 'dev1' }];
+  assert.equal(deletedEntryFor(hidden, new Set(), context)?.id, 'ctx1', 'a deleted context message left its row visible');
+  assert.equal(deletedEntryFor(hidden, new Set(), developer)?.id, 'dev1', 'a deleted developer message left its row visible');
+  assert.equal(entryFor([{ type: 'assistant/message', originId: 'ctx1' }], 'ctx1'), undefined, 'an id is matched only against message envelopes');
+  assert.equal(entryFor([hidden[0], { ...hidden[0], seq: 2 }], 'ctx1'), undefined, 'a duplicated envelope id must fail closed');
+
+  const turns = deletedTurnsOf([{ type: 'assistant/message', turn: 2, step: 1, deletedTurn: true }]);
+  const ghost = row({ 'data-chat-flow-kind': 'context', 'data-chat-flow-key': '13:input-messageghost', 'data-chat-turn': '2' });
+  assert.equal(orphanedByDeletion(ghost, turns, new Set()), true, 'a row with no entry survived its deleted turn');
+  assert.equal(orphanedByDeletion(ghost, turns, new Set([2])), false, 'a turn that still owns a message keeps its rows');
+  assert.equal(orphanedByDeletion(ghost, new Set(), new Set()), false, 'a live turn must keep its rows');
+  assert.equal(orphanedByDeletion(row({ 'data-chat-flow-kind': 'context' }), turns, new Set()), false, 'a row without a verified turn is never guessed');
+  assert.equal(turnOf(ghost), 2);
+  for (const shell of [row({ 'data-chat-flow-kind': 'turn-tail', 'data-chat-turn': '2' }), row({ 'data-chat-flow-kind': 'turn-process', 'data-chat-turn': '2' }),
+    row({ 'data-chat-group-key': 'g', 'data-step-process': '', 'data-chat-turn': '2' })]) {
+    assert.equal(orphanedByDeletion(shell, turns, new Set()), false, 'a shell is collapsed by decorateTurnShells, after its content is proven gone');
+  }
+});
+
 ok('the decorator hides only the exact assistant row for a delete-message tombstone', () => {
   const exact = fakeElement('article');
   exact.setAttribute('data-chat-flow-kind', 'assistant-step');
@@ -1196,8 +1225,8 @@ ok('the decorator hides only the exact assistant row for a delete-message tombst
   const { STATE, HIDDEN_TURN_ATTR, decorateTranscript } = panelConsts(injectEditor(PAGE), [
     'STATE', 'FLOW_SELECTOR', 'HIDDEN_TURN_ATTR', 'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf',
     'labelOf', 'optionValue', 'fallbackTarget', 'targetsOf', 'createTranscriptIndex',
-    'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'projections', 'pinnedRows',
-    'rowOwners', 'hiddenRows', 'setDeletedVisibility', 'decorateTranscript'
+    'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'projections', 'pinnedRows',
+    'rowOwners', 'hiddenRows', 'setDeletedVisibility', 'isGroup', 'isShell', 'retainedTurnsOf', 'orphanedByDeletion', 'decorateTranscript'
   ], [
     'const textLayout = () => ({ targets: [], texts: [], thoughts: [], containers: [1], thinks: [1] });',
     'const document = globalThis.__ctxkitHiddenDocument;',
@@ -1580,7 +1609,7 @@ ok('grouped assistant seats choose one canonical destructive-action owner', () =
 ok('turn deletion waits for confirmation, sends the exact payload, and refreshes only after Host success', async () => {
   globalThis.__ctxkitDelete = { running: false, confirmation: null, calls: [], loads: 0, focuses: 0, notices: [], answer: { ok: true } };
   const { STATE, requestTurnDeletion } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'entryFor', 'canDeleteTurn', 'requestTurnDeletion'
+    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteTurn', 'requestTurnDeletion'
   ], [
     'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => globalThis.__ctxkitDelete.running;',
@@ -1630,7 +1659,7 @@ ok('turn deletion waits for confirmation, sends the exact payload, and refreshes
 ok('truncate-after requires confirmation and sends the retained user boundary exactly', async () => {
   globalThis.__ctxkitTruncate = { confirmation: null, calls: [], loads: 0, focuses: 0, notices: [], answer: { ok: true } };
   const { STATE, requestTruncateAfter } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'entryFor', 'canDeleteTurn', 'mutateHistory', 'requestTruncateAfter'
+    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteTurn', 'mutateHistory', 'requestTruncateAfter'
   ], [
     'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => false;',
@@ -1671,7 +1700,7 @@ ok('truncate-after requires confirmation and sends the retained user boundary ex
 ok('assistant deletion waits for confirmation and sends the exact message payload', async () => {
   globalThis.__ctxkitDeleteMessage = { running: false, confirmation: null, calls: [], loads: 0, focuses: 0, notices: [], answer: { ok: true } };
   const { STATE, requestMessageDeletion } = panelConsts(injectEditor(PAGE), [
-    'STATE', 'entryFor', 'canDeleteMessage', 'requestMessageDeletion'
+    'STATE', 'MESSAGE_ENVELOPES', 'entryFor', 'canDeleteMessage', 'requestMessageDeletion'
   ], [
     'const syncSession = () => {}; const ownsEntry = () => true;',
     'const generationRunning = () => globalThis.__ctxkitDeleteMessage.running;',
@@ -1710,7 +1739,7 @@ ok('assistant deletion waits for confirmation and sends the exact message payloa
 
 ok('a rewritten row requires exact verified provenance, never an id suffix guess', () => {
   const script = injectEditor(PAGE);
-  const { entryFor } = panelConsts(script, ['entryFor']);
+  const { entryFor } = panelConsts(script, ['MESSAGE_ENVELOPES', 'entryFor']);
   const entries = [{ type: 'user/message', id: 'replacement', originId: 'aaa', seq: 19 },
     { type: 'user/message', id: 'bbb', originId: 'bbb', seq: 9 }];
   assert.equal(entryFor(entries, 'bbb').seq, 9, 'an exact origin id must match');
@@ -1723,7 +1752,7 @@ ok('a rewritten row requires exact verified provenance, never an id suffix guess
 
 ok('a reply is matched by position, and only when exactly one reply claims it', () => {
   const script = injectEditor(PAGE);
-  const { entryFor, targetOf } = panelConsts(script, ['flowBody', 'messageIdOf', 'stepPrefix', 'stepOf', 'targetOf', 'entryFor']);
+  const { entryFor, targetOf } = panelConsts(script, ['flowBody', 'messageIdOf', 'stepPrefix', 'stepOf', 'targetOf', 'MESSAGE_ENVELOPES', 'entryFor']);
   const reply = { id: 'r1', seq: 15, type: 'assistant/message', editable: true, turn: 1, step: 1 };
   const other = { id: 'r2', seq: 21, type: 'assistant/message', editable: true, turn: 2, step: 1 };
   const user = { id: 'u1', originId: 'u1', seq: 19, type: 'user/message', editable: true, userIndex: 0 };
@@ -2901,9 +2930,9 @@ ok('a row draws one pencil per editable target, keyed by seq and block', () => {
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
-    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
+    'hovered', 'hoverOnce', 'addPencil', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',
-    'projections', 'pinnedRows', 'rowOwners', 'decorateTranscript'
+    'projections', 'pinnedRows', 'rowOwners', 'isGroup', 'isShell', 'retainedTurnsOf', 'orphanedByDeletion', 'decorateTranscript'
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
@@ -3026,9 +3055,9 @@ ok('signed thinking receives the same per-block pencil as unsigned thinking', ()
     'STATE', 'targetsOf', 'labelOf', 'optionValue', 'fallbackTarget', 'createTranscriptIndex', 'FLOW_SELECTOR', 'PENCIL_ATTR', 'flowRows', 'chatRows', 'running',
     'flowBody', 'messageIdOf', 'turnOf', 'stepPrefix', 'stepOf', 'POINTER_FOCUS_ATTR', 'trackFocusSource', 'pinCss', 'parseKey', 'keyOf',
     'pointed', 'pointerOnce', 'pointerEdit', 'pinAt', 'INNER_CONTROL', 'GESTURE_GRACE',
-    'hovered', 'hoverOnce', 'addPencil', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
+    'hovered', 'hoverOnce', 'addPencil', 'MESSAGE_ENVELOPES', 'entryFor', 'targetOf', 'deletedTurnsOf', 'deletedEntryFor', 'pinTargets', 'blockSuffixNeeded', 'sameTarget',
     'icon', 'CHECK_PATH', 'CROSS_PATH',
-    'projections', 'pinnedRows', 'rowOwners', 'decorateTranscript'
+    'projections', 'pinnedRows', 'rowOwners', 'isGroup', 'isShell', 'retainedTurnsOf', 'orphanedByDeletion', 'decorateTranscript'
   ], [
     'const document = globalThis.__ctxkitDocument;',
     'const installAffordance = () => {}; const setDeletedVisibility = () => {};',
