@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import * as llm from '@deepseek-ai/dsh-llm';
 import { Session, SessionId } from '@deepseek-ai/dsh-session';
-import { createEditStore, historyFingerprint, planWireRewrite } from '../lib/edit.js';
+import { createEditStore, historyFingerprint, planWireRewrite, startsNextTurn } from '../lib/edit.js';
 import { editableIndex, effectiveEditableIndex, nativeEventIndex } from '../lib/edit-durable.js';
 import { EDIT_METHODS, installEditGui } from '../lib/edit-gui.js';
 
@@ -68,6 +68,25 @@ check('truncation after assistant text retains the exact prefix of its message',
   assert.deepEqual(messages[1].content.map(block => block.type), ['text', 'image', 'text']);
   assert.equal(store.restore('block-prefix', deletion.edit.id, messages).ok, true);
   assert.deepEqual(planWireRewrite(messages, store.editsFor('block-prefix')).messages, messages);
+});
+
+check('truncation stops at a text-free continuation turn instead of swallowing it', () => {
+  const base = [user('u', 'question'), answer('a', [text('answer')]), user('v', 'later'), answer('b', [text('later answer')])];
+  const store = createEditStore({ restore: false, save() {} });
+  const deletion = store.truncateAfter('continuation-cut', base, { messageIndex: 1, blockAt: 0 });
+  assert.equal(deletion.ok, true, deletion.reason);
+  // `/continue` arrives after the edit was recorded, as an empty retry user message.
+  const continuation = { id: 'continuation', role: 'user', source: { kind: 'retry' }, content: [] };
+  const messages = [...base, continuation, answer('continuation-answer', [text('continued')])];
+  const plan = planWireRewrite(messages, store.editsFor('continuation-cut'));
+  assert.equal(plan.ok, true, JSON.stringify(plan.refused));
+  assert.deepEqual(plan.messages.map(msg => msg.id), ['u', 'a', 'continuation', 'continuation-answer']);
+});
+
+check('a text-free continuation opens the next turn for an open-ended deletion', () => {
+  const anchor = answer('a', [text('answer')]);
+  const continuation = { id: 'continuation', role: 'user', source: { kind: 'retry' }, content: [] };
+  assert.equal(startsNextTurn(continuation, anchor), true);
 });
 
 check('any opaque typed block can be retained or independently deleted with a payload guard', () => {
